@@ -6,6 +6,8 @@ export enum Network {
   // primary target
   Monad = "Monad",
   MonadTestnet = "MonadTestnet",
+  /** Local Monad devnet (monad-solonet docker, chain id 20143) — real node software */
+  MonadLocalnet = "MonadLocalnet",
   // Ethereum + popular L2s
   Mainnet = "Mainnet",
   Sepolia = "Sepolia",

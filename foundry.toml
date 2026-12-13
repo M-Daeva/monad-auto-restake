@@ -1,0 +1,55 @@
+[profile.default]
+src = "contracts/src"
+test = "contracts/test"
+script = "contracts/script"
+out = "out"
+libs = ["node_modules", "lib"]
+solc_version = "0.8.30"
+# Cancun is the common denominator of Monad, Ethereum and the OP/Arbitrum stacks.
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 10_000
+via_ir = false
+# Stable bytecode → stable CREATE2 addresses (the local test env derives addresses from it)
+bytecode_hash = "none"
+cbor_metadata = false
+# The OZ upgrades validator reads storage layouts from the build info
+ast = true
+build_info = true
+extra_output = ["storageLayout"]
+ffi = false
+
+[profile.default.fuzz]
+runs = 1_000
+
+[profile.ci.fuzz]
+runs = 10_000
+
+[fmt]
+line_length = 100
+tab_width = 4
+bracket_spacing = false
+int_types = "long"
+quote_style = "double"
+number_underscore = "thousands"
+
+[rpc_endpoints]
+local = "http://127.0.0.1:8545"
+monad = "${MONAD_RPC_URL}"
+monad_testnet = "${MONAD_TESTNET_RPC_URL}"
+mainnet = "${MAINNET_RPC_URL}"
+sepolia = "${SEPOLIA_RPC_URL}"
+base = "${BASE_RPC_URL}"
+base_sepolia = "${BASE_SEPOLIA_RPC_URL}"
+arbitrum = "${ARBITRUM_RPC_URL}"
+arbitrum_sepolia = "${ARBITRUM_SEPOLIA_RPC_URL}"
+optimism = "${OPTIMISM_RPC_URL}"
+optimism_sepolia = "${OPTIMISM_SEPOLIA_RPC_URL}"
+
+[etherscan]
+# Etherscan v2 API: one key, chain picked by --chain
+monad = { key = "${ETHERSCAN_API_KEY}", chain = 143 }
+mainnet = { key = "${ETHERSCAN_API_KEY}", chain = 1 }
+base = { key = "${ETHERSCAN_API_KEY}", chain = 8453 }
+arbitrum = { key = "${ETHERSCAN_API_KEY}", chain = 42161 }
+optimism = { key = "${ETHERSCAN_API_KEY}", chain = 10 }

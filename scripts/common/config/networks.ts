@@ -1,4 +1,4 @@
-import type { Chain } from "viem";
+import { defineChain, type Chain } from "viem";
 import {
   anvil,
   arbitrum,
@@ -13,6 +13,20 @@ import {
   sepolia,
 } from "viem/chains";
 import { Network } from "./constants";
+
+/** Monad solonet (monad-solonet docker). Chain id 20143 — not in viem's chain list. */
+export const monadSolonet = defineChain({
+  id: 20143,
+  name: "Monad Solonet",
+  nativeCurrency: { name: "Monad", symbol: "MON", decimals: 18 },
+  rpcUrls: {
+    // host port = network.toml port_base (48000) + 80; see scripts/localnet.sh
+    default: { http: ["http://127.0.0.1:48080"] },
+  },
+  blockExplorers: {
+    default: { name: "Solonet Dashboard", url: "http://127.0.0.1:48082" },
+  },
+});
 
 const gwei = (x: number) => BigInt(Math.round(x * 1e9));
 
@@ -55,6 +69,16 @@ export const NETWORK_CONFIG: Record<Network, NetworkConfig> = {
     isTestnet: true,
     gasMarginBps: 10_750n,
     maxFeePerGasCap: gwei(2_000),
+    confirmations: 1,
+  },
+
+  // Monad solonet (local devnet): unlimited MON, pre-funded dev accounts, gas
+  // effectively free. Same Monad gas-limit semantics as mainnet/testnet.
+  [Network.MonadLocalnet]: {
+    chain: monadSolonet,
+    isTestnet: true,
+    gasMarginBps: 10_750n,
+    maxFeePerGasCap: gwei(1_000),
     confirmations: 1,
   },
 

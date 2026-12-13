@@ -19,7 +19,9 @@
     "app": "bun run scripts/backend/core.ts",
     "guard-example": "bun run scripts/backend/guard-example.ts",
     "check-tokens": "bun run scripts/backend/check-tokens.ts",
-    "guard": "node vault/signing-guard/src/server.ts"
+    "guard": "node vault/signing-guard/src/server.ts",
+    "staking-demo": "bun run scripts/backend/staking-demo.ts",
+    "localnet": "bash scripts/localnet.sh"
   },
   "dependencies": {
     "@openzeppelin/contracts": "5.6.1",

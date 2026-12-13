@@ -21,7 +21,7 @@ This specification describes a non-custodial auto-compounding service for Monad 
 | Epoch / boundary period | 50,000 blocks (~4h12m) | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
 | Epoch delay | 5,000 rounds (`EPOCH_DELAY_ROUNDS`) | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
 | Dust threshold | delegations < 1 gwei revert | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
-| Chain id | 143 (mainnet) · testnet id per [docs](https://docs.monad.xyz/) | — |
+| Chain id | 143 (mainnet) · testnet id per [docs](https://docs.monad.xyz/) · **20143 (localnet / solonet)** | — |
 | Block reward | 18 MON/block | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
 
 ### 1.2 Core protocol constraints the design must respect
@@ -260,7 +260,8 @@ contract CompoundFunding {
 ## 9. Testing
 
 - **Unit (Foundry, mocked precompile):** admin authorization (`msg.sender == address(this)`), opt-in/exclusion logic, event emission, no-value-path property (fuzz: no ETH can leave EOA).
-- **Testnet (real precompile):** forked environments **do not** work against the precompile (no code at address in forks) — all integration tests run on Monad testnet: epoch-timing matrix (before/at/after boundary, inside delay window), n+1 vs n+2 activation verification, dust reverts, undelegate races, revocation flow, 10 MON floor behavior.
+- **Localnet (Monad solonet — primary integration environment):** a complete Monad network in Docker (`~/dev/monad-solonet`, controlled by `scripts/localnet.sh`), running the same node software as testnet/mainnet — so the **real staking precompile** exists locally. Forked environments **do not** work against the precompile (no code at `0x…1000` in forks) and are not used for precompile tests. All integration flows are **Node.js/TypeScript scripts** (Bun + viem, `scripts/backend/`, entry points via `package.json`): the epoch-timing matrix (before/at/after boundary, inside delay window), n+1 vs n+2 activation verification, dust reverts, delegate → claim → undelegate → withdraw lifecycle (`bun run staking-demo`), revocation flow, 10 MON floor behavior (EIP-7702). Localnet properties: chain id **20143**, 10 pre-funded dev accounts (100 MON each, `test test … junk` mnemonic), unlimited MON / effectively free gas, one auto-registered validator (id 1), epoch ~10,000 blocks (~1h) by default — the demo scripts poll epoch boundaries, so long waits are normal on a fresh chain. State control: `scripts/localnet.sh start|pause|stop` (pause = stop block production, state preserved; stop = reset to genesis).
+- **Testnet (Monad testnet — final staging):** the same TS scripts re-run against `MONAD_TESTNET_RPC_URL` with a real keystore signer (§7 flow unchanged) before anything touches mainnet; verifies real-world fees, finality, and wallet support.
 - **Keeper sim:** replay recorded epoch data against policy gates; property: gates never submit inside the delay window; economics gate respects dust and 10× gas rule.
 - **Funding:** signature replay, nonce reuse, capped withdrawal, deposit insufficiency.
 
@@ -275,7 +276,7 @@ contract CompoundFunding {
 
 | Phase | Scope |
 |---|---|
-| P0 — Testnet | Contract + keeper + test suite on Monad testnet; epoch-timing verification |
+| P0 — Localnet | Contract + keeper + test suite on Monad localnet (solonet); epoch-timing verification, then the same suite on Monad testnet |
 | P1 — Audit | Independent audit; fixes |
 | P2 — Private beta | Our own delegators (limit ~50 addresses); keeper funding by our validator |
 | P3 — Public launch | Open opt-in; enrollment open to other validators; dashboard public |

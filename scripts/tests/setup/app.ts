@@ -9,7 +9,7 @@ import {
   getLocalTokenInitCode,
   getLocalTokenSalt,
   Network,
-  type App,
+  type ContractsApp,
   type Provider,
   type TxSigner,
 } from "../../common";
@@ -17,7 +17,7 @@ import { startAnvil } from "./anvil";
 import { AppUser, distributeFunds } from "./app-user";
 import { INITIAL_NATIVE_BALANCE } from "./test-config";
 
-export interface TestApp extends App {
+export interface TestApp extends ContractsApp {
   /** anvil cheatcodes: setBalance, increaseTime, mine, impersonate, snapshot... */
   test: TestClient;
   stop: () => Promise<void>;

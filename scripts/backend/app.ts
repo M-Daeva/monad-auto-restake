@@ -16,11 +16,13 @@ import { getRpc } from "./utils";
 export async function initApp(
   network: Network,
   signer?: TxSigner,
+  addresses?: ContractAddresses,
 ): Promise<App> {
   const provider = createProvider(
     network,
     getRpc(network),
     signer ?? (await loadAdminSigner()),
   );
-  return getHelperSet(provider);
+  // with addresses: App + oracle/minter helpers; without: chain/token only
+  return addresses ? getHelperSet(provider, addresses) : getHelperSet(provider);
 }

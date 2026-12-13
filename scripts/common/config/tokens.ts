@@ -47,6 +47,8 @@ export const TOKEN_ADDRESSES: Record<Exclude<Network, Network.Local>, TokenTable
     [AppToken.USDC]: "0x534b2f3A21130d7a60830c2Df862319e593943A3",
     [AppToken.WETH]: "0x45477f4709771331db81944A5E20eF95Bc7BA2D7",
   },
+  // solonet: fresh devnet genesis — no canonical token deployments; empty.
+  [Network.MonadLocalnet]: {},
 
   [Network.Mainnet]: {
     [AppToken.WNATIVE]: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
