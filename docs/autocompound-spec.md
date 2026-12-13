@@ -1,0 +1,294 @@
+# Auto-Restake for Monad — Technical Specification
+
+**Component:** `AutoCompound` (EIP-7702 delegation target) + Keeper Network + CompoundFunding
+**Status:** Draft v1 · December 2026
+**Companion docs:** `paper.md` (problem & competitive analysis), `vdp-contribution.md` (ecosystem proposal)
+
+---
+
+## 1. Overview
+
+This specification describes a non-custodial auto-compounding service for Monad native staking. Users keep their direct `delegate()` positions and validator choice; a permissionless keeper network submits `compound()` calls on their behalf via **EIP-7702-delegated code on the user's EOA**, with gas funded by validator operators.
+
+### 1.1 Environment constants (mainnet)
+
+| Constant | Value | Source |
+|---|---|---|
+| Staking precompile address | `0x0000000000000000000000000000000000001000` | [Staking API](https://docs.monad.xyz/reference/staking/api) |
+| `compound(uint64)` selector / gas | `0xb34fea67` / 289,325 | [Staking API](https://docs.monad.xyz/reference/staking/api) |
+| `claimRewards(uint64)` selector / gas | `0xa76e2ca5` / 155,375 | [Staking API](https://docs.monad.xyz/reference/staking/api) |
+| `delegate(uint64)` selector / gas | `0x84994fec` / 260,850 | [Staking API](https://docs.monad.xyz/reference/staking/api) |
+| Epoch / boundary period | 50,000 blocks (~4h12m) | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
+| Epoch delay | 5,000 rounds (`EPOCH_DELAY_ROUNDS`) | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
+| Dust threshold | delegations < 1 gwei revert | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
+| Chain id | 143 (mainnet) · testnet id per [docs](https://docs.monad.xyz/) | — |
+| Block reward | 18 MON/block | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
+
+### 1.2 Core protocol constraints the design must respect
+
+1. **Sender-scoped compounding.** The precompile resolves the delegator account by `msg.sender`. A third party cannot compound for another address *through the precompile directly*. ⇒ Automation must execute *in the context of the user's address* — hence EIP-7702.
+2. **Only `CALL` is permitted** to the precompile; `STATICCALL`/`DELEGATECALL`/`CALLCODE` revert. Read functions must be invoked via non-static calls.
+3. **Epoch activation timing:** `compound()` activates stake at epoch **n+1** if submitted before the boundary block, at **n+2** if in the boundary block or during the 5,000-round delay window. ⇒ Keepers must never compound during the delay window.
+4. **Reserve balance / 10 MON floor:** a 7702-delegated EOA's balance cannot be reduced below 10 MON by its own transactions. Keeper-sponsored transactions do not touch the user's balance and are unaffected. Users must be informed that, while delegated, their own transactions cannot draw their balance below 10 MON; undelegating restores full control. ([EIP-7702 docs](https://docs.monad.xyz/developer-essentials/eip-7702))
+5. **`CREATE`/`CREATE2` are banned in delegated-code context.** The implementation contract contains neither.
+6. **No arbitrary historic state from full nodes.** ([Historical data](https://docs.monad.xyz/developer-essentials/historical-data)) ⇒ The keeper reads *current* state only; the indexer persists events itself.
+
+---
+
+## 2. Architecture
+
+```
+┌──────────────┐  1. sign 7702 auth   ┌──────────────────────┐
+│  Delegator   │ ───────────────────▶ │ EOA (user address)   │
+│  (key holder)│                      │ code := AutoCompound │
+└──────────────┘                      └──────────┬───────────┘
+                                       2. keepers call compoundFor()
+                                                 │
+                                        ┌────────▼───────────┐
+                                        │  Staking precompile │
+                                        │  0x…1000            │
+                                        │  msg.sender = EOA   │
+                                        └─────────────────────┘
+
+┌──────────────┐  funds keepers   ┌────────────────┐  compoundFor() tx  ┌────────────┐
+│  Validator   │ ───────────────▶ │ Keeper network │ ─────────────────▶ │  Indexer   │
+│  operator    │                  │ (permissionless)│                    │ (events)   │
+└──────────────┘                  └────────────────┘                    └────────────┘
+```
+
+**Components:**
+
+1. **`AutoCompound`** — immutable, ~100 LOC, the EIP-7702 delegation target. §3.
+2. **Keeper** — off-chain policy engine + transaction submitter. §4.
+3. **`CompoundFunding`** — on-chain escrow where validators deposit MON and authorizes keeper fees by EIP-712 signature. §5.
+4. **Indexer** — persists `AutoCompoundExecuted` events (users, validators, epochs, gas) for the registry dashboard and funding claims. §6.
+5. **Registry / dashboard** — public frontend: user opt-in, validator enrollment, history.
+
+---
+
+## 3. `AutoCompound` Contract
+
+### 3.1 Deployment and delegation
+
+- Deployed once at a fixed address (deterministic CREATE2); immutable, no upgrade path, no owner.
+- A user opts in by signing an EIP-7702 authorization `(chain_id=143, address=AutoCompound, nonce=EOA nonce)` submitted in a type `0x04` transaction (by the user or anyone). The user's EOA then executes `AutoCompound`'s code in its own context.
+- **Revocation:** the user signs a second authorization with `address = 0x000…000` (empty designator) and submits it. Delegation is cleared; the 10 MON floor restriction lifts.
+
+### 3.2 Storage (written to the EOA's own storage)
+
+| Slot | Type | Meaning |
+|---|---|---|
+| 0 | `bool` | `autoCompoundEnabled` — global opt-in |
+| `keccak256(validatorId, BLACKLIST_SLOT)` | `mapping(uint64 => bool)` | per-validator exclusion (default: empty) |
+
+### 3.3 Interface
+
+```solidity
+// SPDX-License-Identifier: MIT
+// Illustrative; exact precompile read signatures per the official
+// Staking API reference. Known selectors verified: compound 0xb34fea67,
+// claimRewards 0xa76e2ca5, delegate 0x84994fec.
+
+interface IMonadStaking {
+    // nonpayable: the precompile rejects STATICCALL, so all reads use CALL
+    function compound(uint64 validatorId) external returns (bool success);
+    function claimRewards(uint64 validatorId) external returns (bool success);
+    // delegator state reads — exact return layout per Staking API reference
+    function getDelegator(uint64 validatorId, address delegator) external returns (bytes memory);
+    function getEpoch() external returns (bytes memory); // epoch, boundary, in_delay_period
+}
+
+contract AutoCompound {
+    // ── user-only administration (msg.sender == address(this)) ──
+    // Only the key holder can send a transaction FROM the EOA, so
+    // msg.sender == address(this) ⇔ signed by the user.
+    function setAutoCompoundEnabled(bool enabled) external;
+    function setValidatorExcluded(uint64 validatorId, bool excluded) external;
+
+    // ── permissionless keeper entry point ──
+    // Anyone may call. Must only ever call precompile.compound() for a
+    // validator the user actively delegates to.
+    function compoundFor(uint64 validatorId) external returns (bool success);
+
+    event AutoCompoundExecuted(address indexed delegator, uint64 indexed validatorId);
+    event AutoCompoundConfig(address indexed delegator, bool enabled);
+}
+```
+
+### 3.4 `compoundFor(uint64 validatorId)` semantics
+
+```
+require(autoCompoundEnabled)
+require(!validatorExcluded[validatorId])
+require(user has an active delegation with validatorId)   // via precompile read
+success = IMonadStaking(0x…1000).compound(validatorId)   // CALL, not STATICCALL
+emit AutoCompoundExecuted(address(this), validatorId)
+return success
+```
+
+Notes:
+
+- **No value transfer, no arbitrary call target, no delegatecall, no selfdestruct, no CREATE.** The only external call is the staking precompile, to `compound` (and precompile reads). There is no receive/fallback — ETH is rejected.
+- **No keeper permissioning on-chain.** Compounding is monotonic and user-beneficial; an open caller set means even a "hostile" caller can only compound the user's own rewards into the user's own stake. Worst case: suboptimal epoch timing (§4.3 bounds this).
+- **Reversion is safe:** if the delegation was removed (undelegated) between keeper read and submit, the precompile reverts and the keeper skips.
+- **Dust:** rewards below 1 gwei cause a revert; keepers gate on economics before submitting (§4.2), so users are never charged for pointless calls.
+
+### 3.5 Security invariants
+
+| ID | Invariant |
+|---|---|
+| INV-1 | Delegated code can never move value out of the EOA (no transfer paths exist). |
+| INV-2 | `compoundFor` calls the precompile only with `compound` and only for validators with an active delegation. |
+| INV-3 | Config changes require `msg.sender == address(this)` — i.e., the key holder. |
+| INV-4 | Revocation is always possible (empty-designator authorization) and requires no keeper cooperation. |
+| INV-5 | Keeper actions are idempotent and monotonic: repeated calls compound zero additional rewards or revert. |
+| INV-6 | `CompoundFunding` (below) releases funds only against a validator's valid signature, with replay protection. |
+
+---
+
+## 4. Keeper Specification
+
+### 4.1 Loop
+
+```
+for each (delegator, validatorId) in funded enrollment set:
+   1. EPOCH TIMING GATE
+      read precompile getEpoch() → in_delay_period?
+      if in_delay_period or past target window: skip          # avoids n+2 activation
+      target window: [boundary_block − MARGIN, boundary_block)
+   2. ECONOMICS GATE
+      read getDelegator() → accrued rewards
+      if rewards < max(10 × estimated_gas_cost, 1 gwei): skip
+   3. GAS RESERVE GATE
+      if max_fee would violate keeper's own reserve balance: skip
+   4. IN-FLIGHT GATE
+      if a compoundFor tx for this (delegator, validator) is pending: skip
+   5. MIN-INTERVAL GATE
+      if time since last successful compound < min_interval (default: 1 epoch): skip
+   6. FUNDING GATE
+      if validator has no active funding authorization for this delegator: skip
+
+   → submit compoundFor(validatorId) from keeper EOA (gas paid by keeper)
+   → await N block confirmations (finality)
+   → read AutoCompoundExecuted event; record (delegator, validatorId, epoch, gas used)
+   → request fee claim against CompoundFunding (validator-signed authorization)
+```
+
+### 4.2 Economics
+
+- Per-epoch yield ≈ 900,000 MON (18/block × 50,000 blocks) ÷ total staked. At ~22.3B staked: **~0.004%/epoch**.
+- Compound fixed cost 289,325 gas ⇒ at 1 gwei ≈ 0.00029 MON. Break-even stake for every-epoch compounding ≈ **7–8k MON**; at 10 gwei ≈ 70–80k MON. Below that, gate 2 reduces frequency automatically.
+- Validator cost to fund a delegator ≈ **0.6 MON/year** at 1 gwei (2,086 txs/year). Keepers charge validators per successful compound (fee authorization, §5); typical fee ≈ gas + margin.
+- Keeper tx ordering note: the staking precompile is a serialization point for parallel execution; compound txs for *different* users may contend on precompile state. Monad's throughput makes this a scheduling concern, not a bottleneck.
+
+### 4.3 Bounding keeper misbehavior
+
+| Misbehavior | Bound |
+|---|---|
+| Compound at suboptimal time (e.g., just after boundary) | One extra epoch of delay on that compounding event; no loss of principal or accrued rewards. |
+| Compound too frequently | Wasted gas; gate 5 + economics gate prevent; user loses nothing (rewards simply move into stake). |
+| Keeper offline | User's rewards simply stop compounding; another keeper can take over (open network). |
+| Malicious funding claims | Bounded by validator deposits (§5); validators cap exposure and can withdraw. |
+
+---
+
+## 5. `CompoundFunding` (keeper fee escrow)
+
+**V1 (recommended first release):** off-chain agreements — validators fund keepers directly per epoch/volume. No on-chain component.
+
+**V2 (spec'd for trustless scaling):**
+
+```solidity
+contract CompoundFunding {
+    mapping(address validator => uint256) public deposits;
+    mapping(address validator => mapping(uint256 nonce => bool)) public usedNonces;
+
+    // EIP-712 signed: (delegator, validatorId, epoch, fee, nonce)
+    struct FeeAuth { address delegator; uint64 validatorId; uint64 epoch; uint256 fee; uint256 nonce; }
+
+    function deposit() external payable;
+    function withdraw(uint256 amount) external;                  // validator-only
+    function claim(FeeAuth calldata a, bytes calldata sig) external; // keeper; anyone can claim on keeper's behalf? No — keeper-specified payee
+}
+```
+
+- Validators deposit MON and sign per-compound fee authorizations for keepers.
+- `claim` checks signature, nonce freshness, and deposit sufficiency, then transfers `fee` to the keeper's payee.
+- **Replay protection:** nonce map. **Caps:** per-validator withdrawal + per-claim fee caps.
+- **V3 (future):** on-chain proof-of-execution via event receipts (zk/optimistic), slashing, keeper reputation.
+
+---
+
+## 6. Indexer
+
+- Subscribes to `AutoCompoundExecuted` and `AutoCompoundConfig` events + staking precompile events (`DelegationIncreased` on compound per [docs](https://docs.monad.xyz/reference/staking/api)).
+- Persists: delegator, validator, epoch, tx hash, gas used, rewards compounded (delta of stake pre/post event).
+- Feeds: public registry dashboard, validator funding statements, VDP impact reports.
+- Constraint: Monad full nodes do not serve arbitrary historic state — the indexer must never depend on re-fetching old state; it derives everything from persisted logs.
+
+---
+
+## 7. Frontend / Opt-in Flow
+
+1. Connect wallet (MetaMask/Phantom — any wallet with 7702 signing; feature-detect).
+2. Read current delegations via precompile; user confirms opt-in ("auto-compound my rewards with my current validators"; optional per-validator exclusions).
+3. Sign EIP-7702 authorization `(143, AutoCompound, nonce)`; submit type 0x04 tx.
+4. Call `setAutoCompoundEnabled(true)` (self-signed tx).
+5. Done. Dashboard shows compounding history, next epoch, enrolled keeper status.
+6. **Revoke:** one-click — sign empty-designator authorization.
+
+**Fallback for wallets without 7702 support (deferred):** per-user vault contract (deposit MON → contract delegates → keeper compounds → user withdraws). Custodial-lite; strictly secondary path.
+
+---
+
+## 8. Edge Cases & Failure Modes
+
+| Case | Behavior |
+|---|---|
+| User undelegates all MON | `compoundFor` reverts; keeper drops the pair. |
+| Rewards below dust (1 gwei) | Precompile reverts; economics gate prevents submission. |
+| Validator leaves active set | Delegator account still exists; compounding remains valid. No in-protocol slashing today ([docs](https://docs.monad.xyz/monad-arch/consensus/staking)) — policy unchanged. |
+| Boundary-block race (tx lands in boundary block) | Compound activates n+2, not n+1. Margin M in gate 1 makes this rare; consequence bounded to one epoch of delay. |
+| Reorg / uncle | Monad finality is ~1s; keeper awaits N confirmations before recording. |
+| User revokes mid-flight | Pending tx reverts; keeper skips. |
+| Multiple keepers submit concurrently | One succeeds; others revert or compound zero; harmless (INV-5). |
+| User wants to drain EOA while delegated | 10 MON floor blocks self-txs below the floor; documented: undelegate (one signature) first, then drain. |
+| Gas price spike | Economics gate raises threshold; compounding pauses rather than overpaying. |
+
+---
+
+## 9. Testing
+
+- **Unit (Foundry, mocked precompile):** admin authorization (`msg.sender == address(this)`), opt-in/exclusion logic, event emission, no-value-path property (fuzz: no ETH can leave EOA).
+- **Testnet (real precompile):** forked environments **do not** work against the precompile (no code at address in forks) — all integration tests run on Monad testnet: epoch-timing matrix (before/at/after boundary, inside delay window), n+1 vs n+2 activation verification, dust reverts, undelegate races, revocation flow, 10 MON floor behavior.
+- **Keeper sim:** replay recorded epoch data against policy gates; property: gates never submit inside the delay window; economics gate respects dust and 10× gas rule.
+- **Funding:** signature replay, nonce reuse, capped withdrawal, deposit insufficiency.
+
+## 10. Audit Scope
+
+- `AutoCompound` (~100 LOC): full audit — the entire security surface.
+- `CompoundFunding` (V2, ~150 LOC): signature scheme, nonce, caps.
+- Keeper: code review only (no fund custody; bounded misbehavior §4.3).
+- Report published; audit completed **before** mainnet opt-in is advertised.
+
+## 11. Rollout
+
+| Phase | Scope |
+|---|---|
+| P0 — Testnet | Contract + keeper + test suite on Monad testnet; epoch-timing verification |
+| P1 — Audit | Independent audit; fixes |
+| P2 — Private beta | Our own delegators (limit ~50 addresses); keeper funding by our validator |
+| P3 — Public launch | Open opt-in; enrollment open to other validators; dashboard public |
+| P4 — Funding V2 | `CompoundFunding` on-chain escrow; keeper onboarding docs |
+
+---
+
+## 12. References
+
+- [Monad staking precompile / API reference](https://docs.monad.xyz/reference/staking/api)
+- [Monad staking — consensus docs](https://docs.monad.xyz/monad-arch/consensus/staking)
+- [Monad staking contract source (GPL-3)](https://github.com/category-labs/monad/blob/7dc5df89224171b3e6b68bfae9dbdc01ca6ef85a/category/execution/monad/staking/staking_contract.cpp)
+- [EIP-7702 on Monad (10 MON floor, CREATE ban)](https://docs.monad.xyz/developer-essentials/eip-7702)
+- [Monad historical data limitations](https://docs.monad.xyz/developer-essentials/historical-data)
+- [EIP-7702 (Ethereum standard)](https://eips.ethereum.org/EIPS/eip-7702)
+- [stake-compound keeper scaffold (policy design reference)](https://git.ptcookie.net/stake-compound/)

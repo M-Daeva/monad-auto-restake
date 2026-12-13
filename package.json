@@ -1,0 +1,38 @@
+{
+  "name": "evm-boilerplate",
+  "version": "1.0.0",
+  "description": "Foundry + viem boilerplate: UUPS oracle, Monad-first multichain client, self-hosted Vault signing guard",
+  "type": "module",
+  "private": true,
+  "volta": {
+    "node": "24.12.0"
+  },
+  "scripts": {
+    "build": "forge build && bun run codegen",
+    "codegen": "bun run scripts/backend/generate-abi.ts",
+    "validate-upgrades": "forge clean && forge build && openzeppelin-upgrades-core validate out/build-info",
+    "test-forge": "forge test",
+    "test-vitest": "vitest run",
+    "test-guard": "./scripts/tests/guard/run.sh",
+    "test-all": "bun run test-forge && bun run test-vitest",
+    "typecheck": "tsc --noEmit",
+    "app": "bun run scripts/backend/core.ts",
+    "guard-example": "bun run scripts/backend/guard-example.ts",
+    "check-tokens": "bun run scripts/backend/check-tokens.ts",
+    "guard": "node vault/signing-guard/src/server.ts"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "5.6.1",
+    "@openzeppelin/contracts-upgradeable": "5.6.1",
+    "dotenv": "^17.2.3",
+    "mathjs": "^15.2.0",
+    "viem": "^2.58.6"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.1",
+    "@openzeppelin/upgrades-core": "^1.48.0"
+  }
+}
