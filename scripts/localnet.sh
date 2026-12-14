@@ -87,6 +87,23 @@ start() {
   # resume block production if the chain was paused (no-op otherwise)
   docker exec "$c" supervisorctl start monad-bft >/dev/null 2>&1 || true
   echo "✔ block generation running — block #$(rpc_block)"
+
+  # wait for the boot-time validator registration (staking-cli task, ~10-30
+  # blocks after the chain starts) so the chain is demo-ready on return —
+  # delegate reverts "unknown validator" if a demo runs before this lands
+  echo "▶ waiting for validator registration (staking-cli) …"
+  local waited=0
+  until docker exec "$c" staking-cli query validator --validator-id 1 2>/dev/null | grep -q secp; do
+    [ "$waited" -ge 180 ] && {
+      echo "⚠ validator 1 not registered after 180s — check: $0 logs" >&2
+      break
+    }
+    sleep 5
+    waited=$((waited + 5))
+  done
+  if [ "$waited" -lt 180 ]; then
+    echo "✔ validator 1 registered — chain is demo-ready"
+  fi
 }
 
 pause() {

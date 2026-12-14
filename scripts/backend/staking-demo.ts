@@ -190,6 +190,23 @@ async function main() {
   const holdAfterFund = await getHold(provider, user.address);
   l(`2. hold balance: ${fmt(holdAfterFund)}`);
 
+  // 2b. wait for the boot-time validator registration: solonet's staking-cli
+  //     task registers validator 1 ~10-30 blocks after the chain starts, so a
+  //     demo run right after `localnet.sh start` can outrace it — delegate
+  //     would revert with "unknown validator" (0x756e6b6e6f776e2076616c696461746f72).
+  await pollUntil(
+    "waiting for validator registration",
+    async () => {
+      try {
+        await callStaking(provider, "getValidator", [VALIDATOR_ID]);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async () => "validator 1 not registered yet (localnet boot still in progress?)",
+  );
+
   // 3. stake (delegate) — msg.value becomes pending stake, activates next epoch
   l(`\n3. delegating ${fmt(STAKE_AMOUNT)} to validator #${VALIDATOR_ID} …`);
   const delegateReceipt = await sendStaking(provider, user, "delegate", [VALIDATOR_ID], {
