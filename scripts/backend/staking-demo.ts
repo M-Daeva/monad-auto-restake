@@ -204,7 +204,8 @@ async function main() {
   l(`   on-chain:    active stake ${fmt(pending.stake)} · pending delta ${fmt(pending.deltaStake)}` +
     ` (activates at epoch ${pending.deltaEpoch})`);
 
-  // 5. wait for the stake to activate (epoch boundary — ~1h on default solonet)
+  // 5. wait for the stake to activate (epoch boundary — ~35-70s with the
+  //    fast-epoch override in monad-solonet's network.toml, ~1h on defaults)
   await pollUntil(
     `waiting for stake activation (epoch ${pending.deltaEpoch})`,
     async () => {
