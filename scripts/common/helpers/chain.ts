@@ -5,14 +5,39 @@ import {
   maxUint256,
   type Address,
   type Hash,
+  type PublicClient,
   type TransactionReceipt,
 } from "viem";
 import { AppToken, getTokenAddress } from "../config";
 import type { QuerySettings } from "../interfaces";
 import { mockWethAbi } from "../schema/abi";
 import type { TxSettings } from "../tx";
-import { fromAtomic, logAndReturn, toAtomic } from "../utils";
+import { fromAtomic, logAndReturn, toAtomic, wait } from "../utils";
 import { TxHelpers } from "./base";
+
+/**
+ * Monad executes blocks with a delay (node constant `EXECUTION_DELAY` = 3
+ * blocks): the txpool validates a sender's balance against the state from
+ * 3 blocks back. A freshly funded account shows a zero balance there, so its
+ * transactions are dropped with "Signer had insufficient balance" until the
+ * funding has aged ~4 blocks.
+ *
+ * Call after funding an account and before that account's first transaction.
+ * Returns the number of blocks waited.
+ */
+export async function waitForBalanceVisibility(
+  client: Pick<PublicClient, "getBlockNumber">,
+  fundedBlock: bigint,
+  delayBlocks = 4n,
+  pollMs = 1_000
+): Promise<bigint> {
+  const target = fundedBlock + delayBlocks;
+  let current: bigint;
+  while ((current = await client.getBlockNumber()) < target) {
+    await wait(pollMs);
+  }
+  return current - fundedBlock;
+}
 
 const NATIVE_DECIMALS = 18;
 

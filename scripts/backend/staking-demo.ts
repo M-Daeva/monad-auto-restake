@@ -4,7 +4,9 @@
 //   bun run staking-demo
 //
 // Flow (user steps from the project plan):
-//   1. create a fresh user account and fund it with MON (admin = funded solonet dev account)
+//   1. create a fresh user account and fund it with MON (admin = funded solonet dev account),
+//      then wait ~4 blocks: Monad's txpool checks balances 3 blocks back, so txs from a
+//      freshly funded account are dropped with "Signer had insufficient balance" otherwise
 //   2. query hold (wallet) balance
 //   3. delegate (stake) MON to the solonet validator (id 1)
 //   4. check hold balance + on-chain stake state (pending → active)
@@ -22,7 +24,6 @@ import {
   encodeFunctionData,
   formatEther,
   parseEther,
-  parseGwei,
   type Address,
   type Hex,
 } from "viem";
@@ -35,6 +36,7 @@ import {
   STAKING_GAS,
   STAKING_PRECOMPILE,
   wait,
+  waitForBalanceVisibility,
   type Actor,
   type Provider,
 } from "../common";
@@ -58,10 +60,11 @@ async function callStaking(
   functionName: "getEpoch" | "getDelegator" | "getWithdrawalRequest" | "getValidator",
   args: unknown[],
 ): Promise<unknown> {
-  const data = (await provider.client.call({
+  // viem's client.call returns { data: Hex | undefined }, not the raw hex string
+  const { data } = await provider.client.call({
     to: STAKING_PRECOMPILE,
     data: encodeFunctionData({ abi: monadStakingAbi, functionName, args } as never),
-  })) as unknown as Hex;
+  });
   if (!data || data.length <= 2) {
     throw new Error(`precompile ${functionName}: empty result (no such account / validator?)`);
   }
@@ -85,21 +88,14 @@ async function sendStaking(
     return await handleTx(provider, call, { executor: actor }, { abi: monadStakingAbi });
   } catch (error) {
     // eth_estimateGas may be unavailable for the precompile on some builds —
-    // retry once with fixed gas (autocompound-spec §1.1) and explicit fees.
+    // retry once with fixed gas (autocompound-spec §1.1). Fees are still
+    // estimated normally: fee estimation does not touch the precompile, and a
+    // hardcoded cap can sit below the node's base fee ("Transaction fee too
+    // low" — e.g. 10 gwei vs ~102 gwei on solonet).
     const gas = STAKING_GAS[functionName as keyof typeof STAKING_GAS];
     if (!gas) throw error;
     l(`  (estimate failed: ${(error as Error).message.split("\n")[0]} — retrying with fixed gas ${gas})`);
-    return handleTx(
-      provider,
-      call,
-      {
-        executor: actor,
-        gas,
-        maxFeePerGas: parseGwei("10"),
-        maxPriorityFeePerGas: parseGwei("0.001"),
-      },
-      { abi: monadStakingAbi },
-    );
+    return handleTx(provider, call, { executor: actor, gas }, { abi: monadStakingAbi });
   }
 }
 
@@ -184,6 +180,11 @@ async function main() {
   );
   gasSpent += fundReceipt.gasUsed * fundReceipt.effectiveGasPrice;
   l(`   funded with ${fmt(FUND_AMOUNT)}`);
+  // Monad's txpool validates balances against the state from 3 blocks back
+  // (delayed execution): the user's txs are dropped with "Signer had
+  // insufficient balance" until the funding is visible there (~4 blocks).
+  const waitedBlocks = await waitForBalanceVisibility(provider.client, fundReceipt.blockNumber);
+  l(`   (waited ${waitedBlocks} blocks for funding visibility)`);
 
   // 2. hold balance
   const holdAfterFund = await getHold(provider, user.address);
