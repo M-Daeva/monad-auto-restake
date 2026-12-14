@@ -455,9 +455,20 @@ async function main() {
     data: "0x",
     authorizationList: [revokeAuth],
   });
-  await provider.client.waitForTransactionReceipt({ hash: revokeHash, confirmations: 1 });
+  const revokeReceipt = await provider.client.waitForTransactionReceipt({
+    hash: revokeHash,
+    confirmations: 1,
+  });
   const codeAfter = (await provider.client.getCode({ address: user.address })) ?? "0x";
   l(`   ✓ code after revocation: ${codeAfter === "0x" ? "empty (delegation cleared)" : codeAfter.length + " bytes"}`);
+
+  // Monad's delayed execution (EXECUTION_DELAY = 3 blocks) applies to the 10 MON
+  // floor check too: a self-tx that drops the balance below the floor reverts
+  // ON-CHAIN until the revocation has aged into the delayed state (~4 blocks).
+  // (Observed: revocation at block 2955, drain at 2957 reverted; same drain
+  // succeeds once aged — same rule as freshly-funded accounts.)
+  const waited = await waitForBalanceVisibility(provider.client, revokeReceipt.blockNumber);
+  l(`   (waited ${waited} blocks for the revocation to age into the delayed state)`);
 
   // after revocation the floor (if any) lifts — the user can drain everything
   const finalBalance = await provider.client.getBalance({ address: user.address });
