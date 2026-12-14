@@ -14,10 +14,6 @@ via_ir = false
 # Stable bytecode → stable CREATE2 addresses (the local test env derives addresses from it)
 bytecode_hash = "none"
 cbor_metadata = false
-# The OZ upgrades validator reads storage layouts from the build info
-ast = true
-build_info = true
-extra_output = ["storageLayout"]
 ffi = false
 
 [profile.default.fuzz]

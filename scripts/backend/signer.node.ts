@@ -11,9 +11,9 @@ const SOURCES: SignerSource[] = ["vault", "keystore", "private_key"];
 /**
  * Resolves a named signer from env:
  *   <NAME>_VAULT        JSON VaultAppRoleConfig — signing-guard + Vault via AppRole (production)
- *                       {"addr":"https://signer.internal:8443","keyName":"oracle-worker",
- *                        "address":"0x...","roleIdFile":"/etc/oracle/role_id",
- *                        "secretIdFile":"/etc/oracle/secret_id"}
+ *                       {"addr":"https://signer.internal:8443","keyName":"keeper-worker",
+ *                        "address":"0x...","roleIdFile":"/etc/keeper/role_id",
+ *                        "secretIdFile":"/etc/keeper/secret_id"}
  *   <NAME>_KEYSTORE     path to an encrypted v3 keystore (`cast wallet new`), password from
  *                       <NAME>_KEYSTORE_PASSWORD_FILE (or <NAME>_KEYSTORE_PASSWORD for dev)
  *   <NAME>_PRIVATE_KEY  0x-hex private key (local anvil / CI only)
