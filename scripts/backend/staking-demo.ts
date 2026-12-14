@@ -258,6 +258,8 @@ async function main() {
   const holdAfterClaim = await getHold(provider, user.address);
   l(`   hold balance: ${fmt(holdBeforeClaim)} → ${fmt(holdAfterClaim)}` +
     `  (rewards received: ${fmt(holdAfterClaim - holdBeforeClaim)})`);
+  l(`   (received > unclaimed above: rewards kept accruing during the claim tx's
+      ~3-block execution — this is only the first installment)`);
 
   // 8. undelegate everything — this does NOT return funds to the wallet:
   //    it creates a withdrawal request, claimable after the withdrawal delay.
@@ -270,6 +272,8 @@ async function main() {
   const request = await getWithdrawal(provider, user.address, 0);
   l(`   hold balance: ${fmt(holdAfterUndelegate)} (unchanged — funds are in the withdrawal request)`);
   l(`   withdrawal request #0: ${fmt(request.amount)}, withdrawable after epoch ${request.withdrawEpoch}`);
+  l(`   (the request keeps earning rewards until withdrawn — the bulk of the run's
+      rewards is paid out by withdraw, not claim)`);
 
   // 9. wait the withdrawal delay, then withdraw → funds back in the wallet
   await pollUntil(
@@ -292,7 +296,7 @@ async function main() {
   l(`hold balance:  ${fmt(holdFinal)}`);
   l(`active stake:  ${fmt(finalState.stake)} (pending: ${fmt(finalState.deltaStake)})`);
   l(`total gas:     ${fmt(gasSpent)}`);
-  l(`net rewards:   ${fmt(netRewards)}  (= claimed rewards − total gas)`);
+  l(`net rewards:   ${fmt(netRewards)}  (= total rewards collected (claim + withdraw) − total gas)`);
   l(`expected:      hold ≈ ${fmt(FUND_AMOUNT)} + rewards − gas, stake = 0\n`);
 }
 
