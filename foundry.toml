@@ -5,8 +5,9 @@ script = "contracts/script"
 out = "out"
 libs = ["node_modules", "lib"]
 solc_version = "0.8.30"
-# Cancun is the common denominator of Monad, Ethereum and the OP/Arbitrum stacks.
-evm_version = "cancun"
+# Prague: EIP-7702 (delegated EOAs) is live on Monad mainnet and required for the
+# AutoCompound delegation tests; no new opcodes, so bytecode is identical to cancun.
+evm_version = "prague"
 optimizer = true
 optimizer_runs = 10_000
 via_ir = false

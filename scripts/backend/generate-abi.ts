@@ -21,6 +21,7 @@ const TARGETS: Target[] = [
   },
   { artifact: "Minter.sol/Minter.json", name: "minter", withBytecode: true },
   { artifact: "IdoToken.sol/IdoToken.json", name: "idoToken", withBytecode: true },
+  { artifact: "AutoCompound.sol/AutoCompound.json", name: "autoCompound", withBytecode: true },
   // test-only contracts, deployed by the anvil test setup
   { artifact: "MockERC20.sol/MockERC20.json", name: "mockErc20", withBytecode: true },
   { artifact: "MockWETH.sol/MockWETH.json", name: "mockWeth", withBytecode: true },

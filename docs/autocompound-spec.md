@@ -73,6 +73,7 @@ This specification describes a non-custodial auto-compounding service for Monad 
 - Deployed once at a fixed address (deterministic CREATE2); immutable, no upgrade path, no owner.
 - A user opts in by signing an EIP-7702 authorization `(chain_id=143, address=AutoCompound, nonce=EOA nonce)` submitted in a type `0x04` transaction (by the user or anyone). The user's EOA then executes `AutoCompound`'s code in its own context.
 - **Revocation:** the user signs a second authorization with `address = 0x000…000` (empty designator) and submits it. Delegation is cleared; the 10 MON floor restriction lifts.
+- **Authorization submission nonce rule** (verified on solonet): the tx consumes the *sender's* nonce before authorizations are processed. Self-submission therefore requires the authorization to be signed with `nonce = current nonce + 1`; signing with the current nonce results in a tx that succeeds but leaves the delegation unapplied (the auth is skipped). Third-party submission (keeper submits the user's signed auth, `authority ≠ sender`) uses the plain current nonce — this is the keeper-bootstrap path.
 
 ### 3.2 Storage (written to the EOA's own storage)
 
@@ -128,7 +129,7 @@ return success
 
 Notes:
 
-- **No value transfer, no arbitrary call target, no delegatecall, no selfdestruct, no CREATE.** The only external call is the staking precompile, to `compound` (and precompile reads). There is no receive/fallback — ETH is rejected.
+- **No value transfer, no arbitrary call target, no delegatecall, no selfdestruct, no CREATE.** The only external call is the staking precompile, to `compound` (and precompile reads). A bare `receive()` accepts plain ETH deposits so the delegated EOA keeps working as a wallet (verified on solonet: without it, every plain transfer to a delegated EOA reverts — the user could not receive MON while delegated). Value only ever moves *in*; INV-1 holds. There is no fallback — unknown calldata reverts.
 - **No keeper permissioning on-chain.** Compounding is monotonic and user-beneficial; an open caller set means even a "hostile" caller can only compound the user's own rewards into the user's own stake. Worst case: suboptimal epoch timing (§4.3 bounds this).
 - **Reversion is safe:** if the delegation was removed (undelegated) between keeper read and submit, the precompile reverts and the keeper skips.
 - **Dust:** rewards below 1 gwei cause a revert; keepers gate on economics before submitting (§4.2), so users are never charged for pointless calls.
@@ -178,6 +179,7 @@ for each (delegator, validatorId) in funded enrollment set:
 
 - Per-epoch yield ≈ 900,000 MON (18/block × 50,000 blocks) ÷ total staked. At ~22.3B staked: **~0.004%/epoch**.
 - Compound fixed cost 289,325 gas ⇒ at 1 gwei ≈ 0.00029 MON. Break-even stake for every-epoch compounding ≈ **7–8k MON**; at 10 gwei ≈ 70–80k MON. Below that, gate 2 reduces frequency automatically.
+- **Measured on solonet:** `compoundFor` total gas ≈ 559k (289,325 precompile fixed + ~270k wrapper: the `getDelegator` precompile read, guards, event). Economics scale accordingly (~13–15k MON break-even at 1 gwei); keepers use the measured per-chain number, not the raw precompile cost.
 - Validator cost to fund a delegator ≈ **0.6 MON/year** at 1 gwei (2,086 txs/year). Keepers charge validators per successful compound (fee authorization, §5); typical fee ≈ gas + margin.
 - Keeper tx ordering note: the staking precompile is a serialization point for parallel execution; compound txs for *different* users may contend on precompile state. Monad's throughput makes this a scheduling concern, not a bottleneck.
 
@@ -232,7 +234,7 @@ contract CompoundFunding {
 
 1. Connect wallet (MetaMask/Phantom — any wallet with 7702 signing; feature-detect).
 2. Read current delegations via precompile; user confirms opt-in ("auto-compound my rewards with my current validators"; optional per-validator exclusions).
-3. Sign EIP-7702 authorization `(143, AutoCompound, nonce)`; submit type 0x04 tx.
+3. Sign EIP-7702 authorization `(143, AutoCompound, nonce)`; submit type 0x04 tx. (Self-submission signs with `nonce + 1` — see §3.1; keepers may also submit the user's signed auth.)
 4. Call `setAutoCompoundEnabled(true)` (self-signed tx).
 5. Done. Dashboard shows compounding history, next epoch, enrolled keeper status.
 6. **Revoke:** one-click — sign empty-designator authorization.
@@ -252,7 +254,8 @@ contract CompoundFunding {
 | Reorg / uncle | Monad finality is ~1s; keeper awaits N confirmations before recording. |
 | User revokes mid-flight | Pending tx reverts; keeper skips. |
 | Multiple keepers submit concurrently | One succeeds; others revert or compound zero; harmless (INV-5). |
-| User wants to drain EOA while delegated | 10 MON floor blocks self-txs below the floor; documented: undelegate (one signature) first, then drain. |
+| User wants to drain EOA while delegated | 10 MON floor blocks self-txs below the floor (verified on solonet); documented: undelegate (one signature) first, then drain. |
+| User receives MON while delegated | Plain transfers land via `receive()` (verified on solonet: without it they revert). Unknown calldata still reverts — no fallback. |
 | Gas price spike | Economics gate raises threshold; compounding pauses rather than overpaying. |
 
 ---
@@ -260,7 +263,7 @@ contract CompoundFunding {
 ## 9. Testing
 
 - **Unit (Foundry, mocked precompile):** admin authorization (`msg.sender == address(this)`), opt-in/exclusion logic, event emission, no-value-path property (fuzz: no ETH can leave EOA).
-- **Localnet (Monad solonet — primary integration environment):** a complete Monad network in Docker (`~/dev/monad-solonet`, controlled by `scripts/localnet.sh`), running the same node software as testnet/mainnet — so the **real staking precompile** exists locally. Forked environments **do not** work against the precompile (no code at `0x…1000` in forks) and are not used for precompile tests. All integration flows are **Node.js/TypeScript scripts** (Bun + viem, `scripts/backend/`, entry points via `package.json`): the epoch-timing matrix (before/at/after boundary, inside delay window), n+1 vs n+2 activation verification, dust reverts, delegate → claim → undelegate → withdraw lifecycle (`bun run staking-demo`), revocation flow, 10 MON floor behavior (EIP-7702). Localnet properties: chain id **20143**, 10 pre-funded dev accounts (100 MON each, `test test … junk` mnemonic), unlimited MON / effectively free gas, one auto-registered validator (id 1), epoch ~10,000 blocks (~1h) by default — the demo scripts poll epoch boundaries, so long waits are normal on a fresh chain. State control: `scripts/localnet.sh start|pause|stop` (pause = stop block production, state preserved; stop = reset to genesis). **Delayed execution:** the txpool validates a sender's balance against the state from `EXECUTION_DELAY` (3) blocks back, so transactions from a freshly funded account are dropped with "Signer had insufficient balance" until the funding has aged ~4 blocks — scripts wait via `waitForBalanceVisibility` after funding an account (and the fixed-gas precompile retry must not hardcode a fee cap below the node's base fee).
+- **Localnet (Monad solonet — primary integration environment):** a complete Monad network in Docker (`~/dev/monad-solonet`, controlled by `scripts/localnet.sh`), running the same node software as testnet/mainnet — so the **real staking precompile** exists locally. Forked environments **do not** work against the precompile (no code at `0x…1000` in forks) and are not used for precompile tests. All integration flows are **Node.js/TypeScript scripts** (Bun + viem, `scripts/backend/`, entry points via `package.json`): the epoch-timing matrix (before/at/after boundary, inside delay window), n+1 vs n+2 activation verification, dust reverts, delegate → claim → undelegate → withdraw lifecycle (`bun run staking-demo`), revocation flow, 10 MON floor behavior (EIP-7702). **EIP-7702 verified working on solonet (2026-12-14, `bun run 7702-probe` + `bun run autocompound-demo`):** type-0x04 txs accepted on chain 20143; delegated EOA `getCode` = `0xef0100 ‖ target`; keeper `compoundFor` executes against the real precompile in the user's context (stake growth verified); self-submission requires authorization nonce = current nonce + 1; the 10 MON floor is enforced on devnet; plain ETH transfers to a delegated EOA revert without a `receive()`. Localnet properties: chain id **20143**, 10 pre-funded dev accounts (100 MON each, `test test … junk` mnemonic), unlimited MON / effectively free gas, one auto-registered validator (id 1), epoch ~10,000 blocks (~1h) by default — the demo scripts poll epoch boundaries, so long waits are normal on a fresh chain. State control: `scripts/localnet.sh start|pause|stop` (pause = stop block production, state preserved; stop = reset to genesis). **Delayed execution:** the txpool validates a sender's balance against the state from `EXECUTION_DELAY` (3) blocks back, so transactions from a freshly funded account are dropped with "Signer had insufficient balance" until the funding has aged ~4 blocks — scripts wait via `waitForBalanceVisibility` after funding an account (and the fixed-gas precompile retry must not hardcode a fee cap below the node's base fee).
 - **Testnet (Monad testnet — final staging):** the same TS scripts re-run against `MONAD_TESTNET_RPC_URL` with a real keystore signer (§7 flow unchanged) before anything touches mainnet; verifies real-world fees, finality, and wallet support.
 - **Keeper sim:** replay recorded epoch data against policy gates; property: gates never submit inside the delay window; economics gate respects dust and 10× gas rule.
 - **Funding:** signature replay, nonce reuse, capped withdrawal, deposit insufficiency.

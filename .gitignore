@@ -15,3 +15,4 @@ broadcast/
 *.log
 DISCUSSION.md
 KNOWLEDGE.md
+scripts/backend/keeper-state.json

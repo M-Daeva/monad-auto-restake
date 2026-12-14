@@ -21,6 +21,9 @@
     "check-tokens": "bun run scripts/backend/check-tokens.ts",
     "guard": "node vault/signing-guard/src/server.ts",
     "staking-demo": "bun run scripts/backend/staking-demo.ts",
+    "autocompound-demo": "bun run scripts/backend/autocompound-demo.ts",
+    "7702-probe": "bun run scripts/backend/7702-probe.ts",
+    "keeper": "bun run scripts/backend/keeper/keeper.ts",
     "localnet": "bash scripts/localnet.sh"
   },
   "dependencies": {
