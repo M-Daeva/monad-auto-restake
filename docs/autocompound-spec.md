@@ -179,7 +179,7 @@ for each (delegator, validatorId) in funded enrollment set:
 
 - Per-epoch yield ≈ 900,000 MON (18/block × 50,000 blocks) ÷ total staked. At ~22.3B staked: **~0.004%/epoch**.
 - Compound fixed cost 289,325 gas ⇒ at 1 gwei ≈ 0.00029 MON. Break-even stake for every-epoch compounding ≈ **7–8k MON**; at 10 gwei ≈ 70–80k MON. Below that, gate 2 reduces frequency automatically.
-- **Measured on solonet:** `compoundFor` total gas ≈ 559k (289,325 precompile fixed + ~270k wrapper: the `getDelegator` precompile read, guards, event). Economics scale accordingly (~13–15k MON break-even at 1 gwei); keepers use the measured per-chain number, not the raw precompile cost.
+- **Measured on solonet:** `compoundFor` executes in ≈ 269k gas on that build (solonet's precompile `compound` is cheaper than the mainnet-documented 289,325); the charged limit was 558,974 = estimate × 2.075, the pipeline's +107.5% limit margin — required because **Monad charges the gas LIMIT, not gas used**. At mainnet 1 gwei the realistic per-tx charge (≈289k precompile + ~30k wrapper, × margin) is ≈ 0.00066 MON → **≈ 1.4 MON/year per delegator** (2,086 txs) — ~2× the 0.6 MON above, which used the bare precompile cost with no wrapper or margin. Break-even stake ≈ 13–15k MON at 1 gwei; keepers measure per chain and don't use the raw precompile number.
 - Validator cost to fund a delegator ≈ **0.6 MON/year** at 1 gwei (2,086 txs/year). Keepers charge validators per successful compound (fee authorization, §5); typical fee ≈ gas + margin.
 - Keeper tx ordering note: the staking precompile is a serialization point for parallel execution; compound txs for *different* users may contend on precompile state. Monad's throughput makes this a scheduling concern, not a bottleneck.
 

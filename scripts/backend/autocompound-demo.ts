@@ -62,6 +62,12 @@ const PROGRESS_MS = 30_000;
 
 const fmt = (wei: bigint) => `${wei} wei (${formatEther(wei)} MON)`;
 
+/** Per-tx fee line: Monad charges the gas LIMIT (not gas used), so this is
+ * receipt.gasUsed × effectiveGasPrice with the pipeline's +107.5% limit margin
+ * already inside receipt.gasUsed. */
+const gasLine = (r: { gasUsed: bigint; effectiveGasPrice: bigint }) =>
+  `   gas: ${r.gasUsed} limit × ${formatEther(r.effectiveGasPrice)} MON = ${fmt(r.gasUsed * r.effectiveGasPrice)}`;
+
 // ── precompile reads (eth_call = plain CALL; the precompile rejects STATICCALL) ──
 
 async function getEpoch(provider: Provider): Promise<{ epoch: bigint; inDelay: boolean }> {
@@ -205,6 +211,7 @@ async function main() {
   gasSpent += deployReceipt.gasUsed * deployReceipt.effectiveGasPrice;
   const autoCompound = deployReceipt.contractAddress!;
   l(`   AutoCompound at ${autoCompound}`);
+  l(gasLine(deployReceipt));
 
   // 2. create the user and fund it (20 MON default: stays above the 10 MON floor)
   l(`\n2. user account  ${user.address}  (fresh random key)`);
@@ -216,6 +223,7 @@ async function main() {
   );
   gasSpent += fundReceipt.gasUsed * fundReceipt.effectiveGasPrice;
   l(`   funded with ${fmt(FUND_AMOUNT)}`);
+  l(gasLine(fundReceipt));
   await waitForBalanceVisibility(provider.client, fundReceipt.blockNumber);
   l(`   hold balance: ${fmt(await provider.client.getBalance({ address: user.address }))}`);
 
@@ -225,6 +233,7 @@ async function main() {
     value: STAKE_AMOUNT,
   });
   gasSpent += delegateReceipt.gasUsed * delegateReceipt.effectiveGasPrice;
+  l(gasLine(delegateReceipt));
   await pollUntil(
     "waiting for stake activation",
     async () => {
@@ -328,7 +337,8 @@ async function main() {
     { abi: autoCompoundAbi },
   );
   gasSpent += enableReceipt.gasUsed * enableReceipt.effectiveGasPrice;
-  l(`   ✓ autoCompoundEnabled = true (gas used ${enableReceipt.gasUsed})`);
+  l(`   ✓ autoCompoundEnabled = true`);
+  l(gasLine(enableReceipt));
 
   // 7. the keeper compounds FOR the user — through the user's own account context
   l("\n7. keeper calls compoundFor(1) on the user's EOA …");
@@ -346,8 +356,10 @@ async function main() {
     { abi: autoCompoundAbi },
   );
   gasSpent += compoundReceipt.gasUsed * compoundReceipt.effectiveGasPrice;
-  l(`   ✓ tx succeeded — gas used ${compoundReceipt.gasUsed}` +
-    ` (precompile compound fixed cost alone: 289,325)`);
+  l(`   ✓ tx succeeded — charged gas limit ${compoundReceipt.gasUsed}` +
+    ` (mainnet docs: precompile compound alone 289,325; solonet actual ≈ 269k,` +
+    ` +107.5% limit margin)`);
+  l(gasLine(compoundReceipt));
   for (const log of compoundReceipt.logs) {
     try {
       const ev = decodeEventLog({ abi: autoCompoundAbi, ...log });
@@ -457,6 +469,7 @@ async function main() {
       { executor: user },
     );
     gasSpent += drainReceipt.gasUsed * drainReceipt.effectiveGasPrice;
+    l(gasLine(drainReceipt));
     l(`   ✓ drained — full control restored after revocation`);
   }
 
@@ -468,7 +481,10 @@ async function main() {
   l(`delegated:      revoked at the end (round trip proven)`);
   l(`user stake:     ${fmt(finalStake.stake)} (delegated to validator #${VALIDATOR_ID}, still staked)`);
   l(`keeper txs:     compoundFor worked against the REAL precompile (sender-scoped ✓)`);
-  l(`total gas:      ${fmt(gasSpent)}\n`);
+  l(`total gas:      ${fmt(gasSpent)}`);
+  l(`               = sum of the 6 txs the demo itself sent (deploy, fund, delegate,`);
+  l(`                 enable, compoundFor, drain), each gas-limit × the chain's base fee.`);
+  l(`                 The keeper's compoundFor alone: see step 7. Not a per-user cost.\n`);
 }
 
 main().catch((error) => {
