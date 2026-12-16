@@ -45,23 +45,21 @@ Gas notes (solonet measurements, 2026-12-16, `bun run gas-measure` — two runs,
 
 ## 2. Architecture
 
-```
-┌──────────────┐  1. sign 7702 auth   ┌──────────────────────┐
-│  Delegator   │ ───────────────────▶ │ EOA (user address)   │
-│  (key holder)│                      │ code := AutoCompound │
-└──────────────┘                      └──────────┬───────────┘
-                                       2. keepers call compoundFor()
-                                                 │
-                                        ┌────────▼───────────┐
-                                        │  Staking precompile │
-                                        │  0x…1000            │
-                                        │  msg.sender = EOA   │
-                                        └─────────────────────┘
-
-┌──────────────┐  funds keepers   ┌────────────────┐  compoundFor() tx  ┌────────────┐
-│  Validator   │ ───────────────▶ │ Keeper network │ ─────────────────▶ │  Indexer   │
-│  operator    │                  │ (permissionless)│                    │ (events)   │
-└──────────────┘                  └────────────────┘                    └────────────┘
+```mermaid
+---
+config:
+  theme: 'base'
+  themeVariables:
+    primaryTextColor: '#ffffff'
+    primaryColor: '#000000'
+---
+flowchart LR
+    Delegator["Delegator<br/>(key holder)"] -- "1. sign 7702 auth" --> EOA["EOA (user address)<br/>code := AutoCompound"]
+    Keeper["Keeper network<br/>(permissionless)"] -- "2. call compoundFor()" --> EOA
+    EOA -- "msg.sender = EOA" --> Precompile["Staking precompile<br/>0x…1000"]
+    Validator["Validator operator"] -- "funds keepers" --> Keeper
+    Keeper -- "compoundFor() tx" --> Indexer["Indexer<br/>(events)"]
+    linkStyle default stroke:green
 ```
 
 **Components:**
