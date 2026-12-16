@@ -15,9 +15,17 @@ This specification describes a non-custodial auto-compounding service for Monad 
 | Constant | Value | Source |
 |---|---|---|
 | Staking precompile address | `0x0000000000000000000000000000000000001000` | [Staking API](https://docs.monad.xyz/reference/staking/api) |
-| `compound(uint64)` selector / gas | `0xb34fea67` / 289,325 | [Staking API](https://docs.monad.xyz/reference/staking/api) |
-| `claimRewards(uint64)` selector / gas | `0xa76e2ca5` / 155,375 | [Staking API](https://docs.monad.xyz/reference/staking/api) |
-| `delegate(uint64)` selector / gas | `0x84994fec` / 260,850 | [Staking API](https://docs.monad.xyz/reference/staking/api) |
+| `delegate(uint64)` selector / gas | `0x84994fec` / 260,850 (docs) · **285,460 solonet-measured** | [Staking API](https://docs.monad.xyz/reference/staking/api) · `bun run gas-measure` |
+| `compound(uint64)` selector / gas | `0xb34fea67` / 289,325 (docs) · **314,161 solonet-measured** | [Staking API](https://docs.monad.xyz/reference/staking/api) · `bun run gas-measure` |
+| `claimRewards(uint64)` selector / gas | `0xa76e2ca5` / 155,375 (docs) · **179,148 solonet-measured** | [Staking API](https://docs.monad.xyz/reference/staking/api) · `bun run gas-measure` |
+| `undelegate(uint64,uint256,uint8)` selector / gas | `0x5cf41514` / **171,793 solonet-measured** (undocumented upstream) | `bun run gas-measure` |
+| `withdraw(uint64,uint8)` selector / gas | `0xaed2ee73` / **90,947 solonet-measured** (undocumented upstream) | `bun run gas-measure` |
+
+Gas notes (solonet measurements, 2026-12-16, `bun run gas-measure` — two runs, byte-identical; the precompile charges deterministically):
+
+- The figures above are **execution gas** (`eth_estimateGas`). **Monad bills the gas LIMIT, not gas used** — the repo's tx pipeline adds a +7.5% limit margin (10,750 bps), so the **charged limits** are: delegate 306,870 · compound 337,724 · claimRewards 192,585 · undelegate 184,678 · withdraw 97,769.
+- The full keeper path `compoundFor` (EIP-7702 execution + AutoCompound code + event + precompile compound) charges **558,974** (estimate ≈ 520k — ~206k wrapper overhead over the direct precompile call), stable across the 2026-12-14 and 2026-12-16 measurements.
+- Solonet (v0.17.0-patched build) runs **9–17% above the mainnet-doc figures** — expect build drift; re-measure on testnet during staging (§9).
 | Epoch / boundary period | 50,000 blocks (~4h12m) | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
 | Epoch delay | 5,000 rounds (`EPOCH_DELAY_ROUNDS`) | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
 | Dust threshold | delegations < 1 gwei revert | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
@@ -178,9 +186,9 @@ for each (delegator, validatorId) in funded enrollment set:
 ### 4.2 Economics
 
 - Per-epoch yield ≈ 900,000 MON (18/block × 50,000 blocks) ÷ total staked. At ~22.3B staked: **~0.004%/epoch**.
-- Compound fixed cost 289,325 gas ⇒ at 1 gwei ≈ 0.00029 MON. Break-even stake for every-epoch compounding ≈ **7–8k MON**; at 10 gwei ≈ 70–80k MON. Below that, gate 2 reduces frequency automatically.
-- **Measured on solonet:** `compoundFor` executes in ≈ 269k gas on that build (solonet's precompile `compound` is cheaper than the mainnet-documented 289,325); the charged limit was 558,974 = estimate × 2.075, the pipeline's +107.5% limit margin — required because **Monad charges the gas LIMIT, not gas used**. At mainnet 1 gwei the realistic per-tx charge (≈289k precompile + ~30k wrapper, × margin) is ≈ 0.00066 MON → **≈ 1.4 MON/year per delegator** (2,086 txs) — ~2× the 0.6 MON above, which used the bare precompile cost with no wrapper or margin. Break-even stake ≈ 13–15k MON at 1 gwei; keepers measure per chain and don't use the raw precompile number.
-- Validator cost to fund a delegator ≈ **0.6 MON/year** at 1 gwei (2,086 txs/year). Keepers charge validators per successful compound (fee authorization, §5); typical fee ≈ gas + margin.
+- Compound fixed cost 314,161 gas (solonet-measured execution; mainnet docs 289,325) ⇒ charged ≈ 337,724 with the +7.5% limit margin ⇒ at 1 gwei ≈ 0.00034 MON. Break-even stake for every-epoch compounding ≈ **8–9k MON**; at 10 gwei ≈ 80–90k MON. Below that, gate 2 reduces frequency automatically.
+- **Measured on solonet (2026-12-16, deterministic):** the full `compoundFor` path (7702 execution + AutoCompound + event + precompile compound) estimates ≈ 520k gas and charges **558,974** (= estimate × 1.075 — the pipeline's +7.5% limit margin; Monad charges the gas LIMIT, not gas used). The wrapper overhead over a direct precompile compound is ≈ 206k gas. Extrapolated to mainnet (precompile compound at the documented 289,325 + the same ≈ 206k wrapper, × 1.075): charged ≈ 0.00053 MON/tx at 1 gwei → **≈ 1.1 MON/year per delegator** (2,086 txs). Break-even stake ≈ 13–14k MON at 1 gwei. Keepers must measure per chain — solonet's precompile runs 9–17% above the mainnet-doc figures, so the testnet measurement (§9) is the one to trust for mainnet pricing.
+- Validator cost to fund a delegator ≈ **1.1 MON/year** at 1 gwei (2,086 txs/year, full wrapper cost — the bare precompile number without wrapper or margin was ~0.3 MON and is not achievable). Keepers charge validators per successful compound (fee authorization, §5); typical fee ≈ gas + margin.
 - Keeper tx ordering note: the staking precompile is a serialization point for parallel execution; compound txs for *different* users may contend on precompile state. Monad's throughput makes this a scheduling concern, not a bottleneck.
 
 ### 4.3 Bounding keeper misbehavior

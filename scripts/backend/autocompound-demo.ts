@@ -63,8 +63,8 @@ const PROGRESS_MS = 30_000;
 const fmt = (wei: bigint) => `${wei} wei (${formatEther(wei)} MON)`;
 
 /** Per-tx fee line: Monad charges the gas LIMIT (not gas used), so this is
- * receipt.gasUsed × effectiveGasPrice with the pipeline's +107.5% limit margin
- * already inside receipt.gasUsed. */
+ * receipt.gasUsed × effectiveGasPrice with the pipeline's +7.5% limit margin
+ * (10,750 bps) already inside receipt.gasUsed. */
 const gasLine = (r: { gasUsed: bigint; effectiveGasPrice: bigint }) =>
   `   gas: ${r.gasUsed} limit × ${formatEther(r.effectiveGasPrice)} MON = ${fmt(r.gasUsed * r.effectiveGasPrice)}`;
 
@@ -357,8 +357,8 @@ async function main() {
   );
   gasSpent += compoundReceipt.gasUsed * compoundReceipt.effectiveGasPrice;
   l(`   ✓ tx succeeded — charged gas limit ${compoundReceipt.gasUsed}` +
-    ` (mainnet docs: precompile compound alone 289,325; solonet actual ≈ 269k,` +
-    ` +107.5% limit margin)`);
+    ` (wrapper: 7702 execution + AutoCompound + event; the precompile compound` +
+    ` alone charges 337,724 on solonet — see bun run gas-measure)`);
   l(gasLine(compoundReceipt));
   for (const log of compoundReceipt.logs) {
     try {

@@ -126,15 +126,18 @@ export const monadStakingAbi = [
 ] as const;
 
 /**
- * Fixed gas costs (docs/autocompound-spec.md §1.1 for delegate/compound/claimRewards).
- * Used as fallback when eth_estimateGas is unavailable for the precompile.
- * undelegate/withdraw are not in the spec — generous safe upper bounds.
- * (Monad charges the gas LIMIT, not gas used, so keep these honest.)
+ * Fixed gas costs — fallback when eth_estimateGas is unavailable for the precompile.
+ * Based on the solonet-measured CHARGED limits (2026-12-16, `bun run gas-measure`,
+ * deterministic): delegate 306,870 · compound 337,724 · claimRewards 192,585 ·
+ * undelegate 184,678 · withdraw 97,769 — plus headroom for state variance.
+ * Monad charges the gas LIMIT, not gas used: overshooting costs a little,
+ * undershooting reverts AND still bills the limit, so always round up.
+ * (docs/autocompound-spec.md §1.1; re-check against testnet during staging.)
  */
 export const STAKING_GAS = {
-  delegate: 260_850n,
-  compound: 289_325n,
-  claimRewards: 155_375n,
-  undelegate: 500_000n,
-  withdraw: 500_000n,
+  delegate: 350_000n,
+  compound: 400_000n,
+  claimRewards: 250_000n,
+  undelegate: 250_000n,
+  withdraw: 150_000n,
 } as const;

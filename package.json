@@ -20,6 +20,7 @@
     "7702-probe": "bun run scripts/backend/7702-probe.ts",
     "keeper": "bun run scripts/backend/keeper/keeper.ts",
     "timing-matrix": "bun run scripts/backend/keeper/timing-matrix.ts",
+    "gas-measure": "bun run scripts/backend/gas-measure.ts",
     "canonical-address": "bun run scripts/backend/canonical-address.ts",
     "localnet": "bash scripts/localnet.sh"
   },
