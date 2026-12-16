@@ -1,24 +1,19 @@
-// NODE ONLY. Named signers (ADMIN, WORKER, ...) resolved from env.
+// NODE ONLY. Named signers (ADMIN, ...) resolved from env.
 import { privateKeyToAccount } from "viem/accounts";
 import type { Hex } from "viem";
 import type { TxSigner } from "../common";
 import { decryptKeystore, readSecretFile } from "./utils";
-import { loadVaultSigner, type VaultAppRoleConfig } from "./vault.node";
 
-type SignerSource = "vault" | "keystore" | "private_key";
-const SOURCES: SignerSource[] = ["vault", "keystore", "private_key"];
+type SignerSource = "keystore" | "private_key";
+const SOURCES: SignerSource[] = ["keystore", "private_key"];
 
 /**
  * Resolves a named signer from env:
- *   <NAME>_VAULT        JSON VaultAppRoleConfig — signing-guard + Vault via AppRole (production)
- *                       {"addr":"https://signer.internal:8443","keyName":"keeper-worker",
- *                        "address":"0x...","roleIdFile":"/etc/keeper/role_id",
- *                        "secretIdFile":"/etc/keeper/secret_id"}
  *   <NAME>_KEYSTORE     path to an encrypted v3 keystore (`cast wallet new`), password from
  *                       <NAME>_KEYSTORE_PASSWORD_FILE (or <NAME>_KEYSTORE_PASSWORD for dev)
  *   <NAME>_PRIVATE_KEY  0x-hex private key (local anvil / CI only)
  *
- * <NAME>_SOURCE=vault|keystore|private_key picks one explicitly; otherwise the first one set wins.
+ * <NAME>_SOURCE=keystore|private_key picks one explicitly; otherwise the first one set wins.
  * Returns undefined if none is set.
  */
 export async function loadSignerFromEnv(
@@ -40,9 +35,6 @@ export async function loadSignerFromEnv(
   }
 
   switch (source) {
-    case "vault":
-      return loadVaultSigner(JSON.parse(value) as VaultAppRoleConfig);
-
     case "keystore": {
       const passwordFile = env[`${name}_KEYSTORE_PASSWORD_FILE`];
       const password = passwordFile
@@ -67,16 +59,11 @@ export function loadAdminSigner(): Promise<TxSigner> {
   return loadRequired("ADMIN");
 }
 
-/** Worker: the hot key that updates prices. Production: WORKER_VAULT. */
-export function loadWorkerSigner(): Promise<TxSigner> {
-  return loadRequired("WORKER");
-}
-
 export async function loadRequired(name: string): Promise<TxSigner> {
   const signer = await loadSignerFromEnv(name);
   if (!signer) {
     throw new Error(
-      `${name} signer not configured: set ${name}_VAULT, ${name}_KEYSTORE or ${name}_PRIVATE_KEY in .env`
+      `${name} signer not configured: set ${name}_KEYSTORE or ${name}_PRIVATE_KEY in .env`
     );
   }
   return signer;
