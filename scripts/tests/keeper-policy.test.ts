@@ -24,6 +24,7 @@ const pair = (over: Partial<PairState> = {}): PairState => ({
   activeStake: 1_000n,
   unclaimedRewards: 100n,
   lastCompoundBlock: 0n,
+  minIntervalBlocks: 0n,
   inFlight: false,
   ...over,
 });
@@ -92,6 +93,47 @@ describe("keeper policy gates", () => {
 
   it("skips pairs with an in-flight tx", () => {
     expect(decide(pair({ inFlight: true }), epoch(), economics()).reason).toBe("in-flight");
+  });
+
+  it("a user-set restake interval replaces the per-epoch rule", () => {
+    // interval 40 blocks: compounded 30 blocks ago → skip, even in a NEW epoch
+    // (the per-epoch gate would have allowed it)
+    expect(
+      decide(
+        pair({ lastCompoundBlock: 12_700n, minIntervalBlocks: 40n }),
+        epoch({ block: 12_730n, epochStartBlock: 12_700n }),
+        economics(),
+      ).reason,
+    ).toBe("below-interval");
+    // …but 40+ blocks ago → ok, within the same epoch
+    expect(
+      decide(pair({ lastCompoundBlock: 12_700n, minIntervalBlocks: 40n }), epoch(), economics())
+        .reason,
+    ).toBe("ok");
+  });
+
+  it("a long interval skips across epoch boundaries (sub-epoch intervals allowed)", () => {
+    // interval 200 blocks, compounded last epoch → still below interval
+    expect(
+      decide(
+        pair({ lastCompoundBlock: 12_500n, minIntervalBlocks: 200n }),
+        epoch({ block: 12_600n }),
+        economics(),
+      ).reason,
+    ).toBe("below-interval");
+    expect(
+      decide(
+        pair({ lastCompoundBlock: 12_500n, minIntervalBlocks: 200n }),
+        epoch({ block: 12_700n }),
+        economics(),
+      ).reason,
+    ).toBe("ok");
+  });
+
+  it("a fresh pair with an interval never blocks the first compound", () => {
+    expect(
+      decide(pair({ minIntervalBlocks: 40n }), epoch(), economics()).reason,
+    ).toBe("ok");
   });
 
   it("economics gate: rewards must cover 10× gas cost", () => {

@@ -10,6 +10,11 @@ import type { Address } from "viem";
 export const STAKING_PRECOMPILE: Address =
   "0x0000000000000000000000000000000000001000";
 
+// getDelegations/getExecutionValidatorSet signatures verified live on solonet
+// (v0.17.0, 2026-12-16). NB: a newer upstream snapshot renames the former to
+// getValidatorsForDelegator — re-verify both names against the testnet build
+// during staging before relying on them there.
+
 /**
  * Getters are declared `nonpayable` (not `view`) on purpose: the precompile
  * rejects STATICCALL/DELEGATECALL/CALLCODE. JSON-RPC eth_call is a plain CALL,
@@ -101,6 +106,31 @@ export const monadStakingAbi = [
       { name: "withdrawalAmount", type: "uint256" },
       { name: "accRewardPerToken", type: "uint256" },
       { name: "withdrawEpoch", type: "uint64" },
+    ],
+  },
+  {
+    type: "function",
+    name: "getDelegations",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "delegator", type: "address" },
+      { name: "startValId", type: "uint64" },
+    ],
+    outputs: [
+      { name: "done", type: "bool" },
+      { name: "nextValId", type: "uint64" },
+      { name: "valIds", type: "uint64[]" },
+    ],
+  },
+  {
+    type: "function",
+    name: "getExecutionValidatorSet",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "startIndex", type: "uint32" }],
+    outputs: [
+      { name: "done", type: "bool" },
+      { name: "nextIndex", type: "uint32" },
+      { name: "valIds", type: "uint64[]" },
     ],
   },
   {

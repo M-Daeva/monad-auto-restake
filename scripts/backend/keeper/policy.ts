@@ -25,6 +25,10 @@ export interface PairState {
   unclaimedRewards: bigint;
   /** 0n = never compounded */
   lastCompoundBlock: bigint;
+  /** min blocks between compounds, derived from the user's on-chain
+   * restakeIntervalSeconds × measured block cadence. 0 = default (one
+   * compound per epoch). */
+  minIntervalBlocks: bigint;
   inFlight: boolean;
 }
 
@@ -49,6 +53,7 @@ export type GateReason =
   | "excluded"
   | "no-active-stake"
   | "already-compounded-this-epoch"
+  | "below-interval"
   | "in-flight"
   | "below-economics-threshold"
   | "insufficient-keeper-balance";
@@ -108,12 +113,19 @@ export function decide(
     return skip("too-close-to-boundary");
   }
 
-  // min-interval (spec §4.1 gate 5): one compound per epoch per pair
-  if (
-    pair.lastCompoundBlock !== 0n &&
-    pair.lastCompoundBlock >= epoch.epochStartBlock + BigInt(epoch.delayLength)
-  ) {
-    return skip("already-compounded-this-epoch");
+  // min-interval (spec §4.1 gate 5): one compound per epoch per pair by
+  // default; a user-set restake interval (on-chain restakeIntervalSeconds,
+  // converted to blocks by the caller) replaces the per-epoch rule — a
+  // sub-epoch interval compounds multiple times per epoch, a long one skips
+  // epochs. The economics gate still bounds waste either way.
+  if (pair.lastCompoundBlock !== 0n) {
+    if (pair.minIntervalBlocks > 0n) {
+      if (epoch.block - pair.lastCompoundBlock < pair.minIntervalBlocks) {
+        return skip("below-interval");
+      }
+    } else if (pair.lastCompoundBlock >= epoch.epochStartBlock + BigInt(epoch.delayLength)) {
+      return skip("already-compounded-this-epoch");
+    }
   }
 
   // economics (spec §4.1 gate 2): rewards < max(10×gasCost, dust) → skip

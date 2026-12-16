@@ -1,6 +1,9 @@
 {
-  "_note": "Localnet test enrollment (chain 20143). The delegator is a demo user left delegated by `AUTOCMP_KEEP_DELEGATED=1 bun run autocompound-demo` — replace with fresh pairs per environment.",
+  "_note": "Managed by server.ts (network MonadLocalnet). The keeper reloads this file every loop.",
   "pairs": [
-    { "delegator": "0x08dc2c2B87D25AeFA71B93Ad70F238Cfda5123A0", "validatorId": 1 }
+    {
+      "delegator": "0x08dc2c2B87D25AeFA71B93Ad70F238Cfda5123A0",
+      "validatorId": 1
+    }
   ]
 }

@@ -100,6 +100,45 @@ contract AutoCompoundTest is Test {
         assertFalse(AutoCompound(user).validatorExcluded(validatorId));
     }
 
+    function test_setRestakeInterval_onlyKeyHolder() public {
+        vm.expectEmit(true, false, false, true, user);
+        emit AutoCompound.AutoCompoundInterval(user, 3600);
+        vm.prank(user);
+        AutoCompound(user).setRestakeInterval(3600);
+        assertEq(AutoCompound(user).restakeIntervalSeconds(), 3600);
+
+        vm.expectRevert(AutoCompound.NotDelegator.selector);
+        vm.prank(keeper);
+        AutoCompound(user).setRestakeInterval(0);
+        assertEq(AutoCompound(user).restakeIntervalSeconds(), 3600);
+
+        // 0 = keeper default (once per epoch) is a valid value
+        vm.prank(user);
+        AutoCompound(user).setRestakeInterval(0);
+        assertEq(AutoCompound(user).restakeIntervalSeconds(), 0);
+    }
+
+    function test_configure_setsEnabledAndInterval() public {
+        vm.expectEmit(true, false, false, true, user);
+        emit AutoCompound.AutoCompoundConfig(user, true);
+        vm.expectEmit(true, false, false, true, user);
+        emit AutoCompound.AutoCompoundInterval(user, 300);
+        vm.prank(user);
+        AutoCompound(user).configure(true, 300);
+        assertTrue(AutoCompound(user).autoCompoundEnabled());
+        assertEq(AutoCompound(user).restakeIntervalSeconds(), 300);
+
+        vm.expectRevert(AutoCompound.NotDelegator.selector);
+        vm.prank(keeper);
+        AutoCompound(user).configure(false, 0);
+        assertTrue(AutoCompound(user).autoCompoundEnabled());
+
+        vm.prank(user);
+        AutoCompound(user).configure(false, 0);
+        assertFalse(AutoCompound(user).autoCompoundEnabled());
+        assertEq(AutoCompound(user).restakeIntervalSeconds(), 0);
+    }
+
     // ── compoundFor: the happy path (sender-scoped compounding) ───────────────
 
     function test_compoundFor_compoundsInUserContext() public {
@@ -293,6 +332,16 @@ contract AutoCompoundTest is Test {
         vm.prank(user);
         (bool ok3,) = user.call{value: 1}(abi.encodeCall(AutoCompound.setValidatorExcluded, (VALIDATOR, true)));
         ok3;
+
+        vm.expectRevert();
+        vm.prank(user);
+        (bool ok4,) = user.call{value: 1}(abi.encodeCall(AutoCompound.setRestakeInterval, (300)));
+        ok4;
+
+        vm.expectRevert();
+        vm.prank(user);
+        (bool ok5,) = user.call{value: 1}(abi.encodeCall(AutoCompound.configure, (true, 300)));
+        ok5;
     }
 
     // ── the precompile rejects STATICCALL; AutoCompound must use CALL ──────────

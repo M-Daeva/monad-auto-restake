@@ -12,10 +12,12 @@
 // optimizer_runs 10_000, bytecode_hash = "none", cbor_metadata = false), so
 // the artifact in out/ fully defines the canonical address on every chain.
 //
-// Salt scheme (PROPOSAL — change before the first real deployment if desired):
-//   keccak256("monad-auto-restake/AutoCompound/v1")
+// Salt scheme:
+//   keccak256("monad-auto-restake/AutoCompound/v2")
 // A self-describing, chain-independent salt: same AutoCompound address on
-// localnet, testnet and mainnet. Bumping to /v2 gives a fresh address.
+// localnet, testnet and mainnet. /v1 was the pre-restake-interval contract
+// (slot 2); /v2 adds restakeIntervalSeconds + configure() — bumped before
+// any testnet/mainnet deployment, only localnet carried /v1.
 //
 // Deploy with the same salt:
 //   forge create --rpc-url monad_testnet --create2 --salt <SALT_HEX> AutoCompound
@@ -29,20 +31,28 @@
 // independent verification of the derivation):
 //   DEPLOY_CANONICAL=1 DEPLOY_NETWORK=MonadLocalnet bun run canonical-address
 // Deploys from the ADMIN signer on the chosen network (default MonadLocalnet).
-import { keccak256, getAddress, type Hex } from "viem";
+import { keccak256, getAddress, type Address, type Hex } from "viem";
 import { readFileSync } from "node:fs";
 import { createProvider, CREATE2_FACTORY, handleTx, Network } from "../common";
 import { loadAdminSigner } from "./signer.node";
 import { getRpc } from "./utils";
 
 /** Canonical salt — see the header comment. */
-export const CANONICAL_SALT = keccak256(Buffer.from("monad-auto-restake/AutoCompound/v1"));
+export const CANONICAL_SALT = keccak256(Buffer.from("monad-auto-restake/AutoCompound/v2"));
 export const ARTIFACT_PATH = new URL("../../out/AutoCompound.sol/AutoCompound.json", import.meta.url)
   .pathname;
 
 function derive(factory: `0x${string}`, salt: `0x${string}`, initCodeHash: `0x${string}`) {
   const address = keccak256(`0xff${factory.slice(2)}${salt.slice(2)}${initCodeHash.slice(2)}`);
   return getAddress(`0x${address.slice(-40)}`);
+}
+
+/** The fixed AutoCompound address on every chain (factory + salt + artifact). */
+export function deriveCanonicalAddress(): Address {
+  const artifact = JSON.parse(readFileSync(ARTIFACT_PATH, "utf8")) as {
+    bytecode: { object: `0x${string}` };
+  };
+  return derive(CREATE2_FACTORY, CANONICAL_SALT, keccak256(artifact.bytecode.object));
 }
 
 async function deployCanonical(

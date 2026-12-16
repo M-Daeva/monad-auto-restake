@@ -9,8 +9,9 @@ pragma solidity 0.8.30;
 ///
 /// Design: docs/autocompound-spec.md §3. Storage lives in the EOA's own storage
 /// (plain slots, stable layout — no upgrades, no initialization):
-///   slot 0: autoCompoundEnabled  (bool)
-///   slot 1: validatorExcluded    (mapping(uint64 => bool))
+///   slot 0: autoCompoundEnabled     (bool)
+///   slot 1: validatorExcluded       (mapping(uint64 => bool))
+///   slot 2: restakeIntervalSeconds  (uint64 — 0 = keeper default, once per epoch)
 ///
 /// Security invariants (spec §3.5):
 ///   INV-1: no value can ever leave the EOA — there are no transfer paths.
@@ -37,6 +38,13 @@ contract AutoCompound {
     /// @dev slot 1 (mapping layout: keccak256(abi.encode(validatorId, 1)))
     mapping(uint64 validatorId => bool excluded) public validatorExcluded;
 
+    /// @notice Minimum wall-clock interval between keeper compounds, set by the
+    /// key holder only. 0 = keeper default (at most one compound per epoch).
+    /// The keeper reads this through the delegation and converts it to blocks
+    /// using the measured block cadence of the chain it runs on.
+    /// @dev slot 2
+    uint64 public restakeIntervalSeconds;
+
     // ── events ─────────────────────────────────────────────────────────────────
 
     /// @notice A keeper successfully compounded rewards into stake for the delegator.
@@ -49,6 +57,9 @@ contract AutoCompound {
     event AutoCompoundValidatorExcluded(
         address indexed delegator, uint64 indexed validatorId, bool excluded
     );
+
+    /// @notice The key holder changed the restake interval.
+    event AutoCompoundInterval(address indexed delegator, uint64 intervalSeconds);
 
     // ── errors ─────────────────────────────────────────────────────────────────
 
@@ -78,6 +89,21 @@ contract AutoCompound {
     function setValidatorExcluded(uint64 validatorId, bool excluded) external onlyDelegator {
         validatorExcluded[validatorId] = excluded;
         emit AutoCompoundValidatorExcluded(address(this), validatorId, excluded);
+    }
+
+    /// @notice Set the restake interval. Self-signed transaction.
+    function setRestakeInterval(uint64 intervalSeconds) external onlyDelegator {
+        restakeIntervalSeconds = intervalSeconds;
+        emit AutoCompoundInterval(address(this), intervalSeconds);
+    }
+
+    /// @notice One-shot configuration (the UI's enable flow sends this single
+    /// self-tx instead of two). Self-signed transaction.
+    function configure(bool enabled, uint64 intervalSeconds) external onlyDelegator {
+        autoCompoundEnabled = enabled;
+        restakeIntervalSeconds = intervalSeconds;
+        emit AutoCompoundConfig(address(this), enabled);
+        emit AutoCompoundInterval(address(this), intervalSeconds);
     }
 
     /// @notice Accept plain ETH transfers so the delegated EOA keeps working as a

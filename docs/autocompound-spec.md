@@ -68,7 +68,7 @@ flowchart LR
 2. **Keeper** — off-chain policy engine + transaction submitter. §4.
 3. **`CompoundFunding`** — on-chain escrow where validators deposit MON and authorizes keeper fees by EIP-712 signature. §5.
 4. **Indexer** — persists `AutoCompoundExecuted` events (users, validators, epochs, gas) for the registry dashboard and funding claims. §6.
-5. **Registry / dashboard** — public frontend: user opt-in, validator enrollment, history.
+5. **Registry / dashboard** — public frontend (`~/dev/monad-auto-restake-ui`, Vite + wagmi): validator selection, delegate/undelegate/withdraw/claim, opt-in with per-cluster restake periods (localnet 1m/5m/20m/1h · testnet 1h/6h/24h · mainnet 1w/2w/1mo), keeper enrollment. Backed by `scripts/backend/server.ts` (faucet, 7702 relay, enrollment API).
 
 ---
 
@@ -87,6 +87,7 @@ flowchart LR
 |---|---|---|
 | 0 | `bool` | `autoCompoundEnabled` — global opt-in |
 | `keccak256(validatorId, BLACKLIST_SLOT)` | `mapping(uint64 => bool)` | per-validator exclusion (default: empty) |
+| 2 | `uint64` | `restakeIntervalSeconds` — min wall-clock interval between keeper compounds (0 = keeper default, once per epoch). Read by the keeper through the delegation and converted to blocks via the measured block cadence. |
 
 ### 3.3 Interface
 
@@ -111,6 +112,9 @@ contract AutoCompound {
     // msg.sender == address(this) ⇔ signed by the user.
     function setAutoCompoundEnabled(bool enabled) external;
     function setValidatorExcluded(uint64 validatorId, bool excluded) external;
+    function setRestakeInterval(uint64 intervalSeconds) external;
+    // one-shot configuration (the UI enable flow sends this single self-tx)
+    function configure(bool enabled, uint64 intervalSeconds) external;
 
     // ── permissionless keeper entry point ──
     // Anyone may call. Must only ever call precompile.compound() for a
@@ -171,7 +175,11 @@ for each (delegator, validatorId) in funded enrollment set:
    4. IN-FLIGHT GATE
       if a compoundFor tx for this (delegator, validator) is pending: skip
    5. MIN-INTERVAL GATE
-      if time since last successful compound < min_interval (default: 1 epoch): skip
+      min_interval = max(1 epoch, user's restakeIntervalSeconds × measured block cadence)
+      (default when unset: 1 epoch; a user-set interval REPLACES the per-epoch
+      rule — sub-epoch intervals compound multiple times per epoch, long
+      intervals skip epochs; the economics gate still bounds waste)
+      if time since last successful compound < min_interval: skip
    6. FUNDING GATE
       if validator has no active funding authorization for this delegator: skip
 
@@ -245,7 +253,7 @@ contract CompoundFunding {
 5. Done. Dashboard shows compounding history, next epoch, enrolled keeper status.
 6. **Revoke:** one-click — sign empty-designator authorization.
 
-**Fallback for wallets without 7702 support (deferred):** per-user vault contract (deposit MON → contract delegates → keeper compounds → user withdraws). Custodial-lite; strictly secondary path.
+**Fallback for wallets without 7702 support (required for public rollout — verified 2026-12-16):** no mainstream extension wallet can produce a 7702 authorization (Rabby blocks `eth_sign` and refuses type-4 sends; MetaMask rejects external type-4; only embedded wallets like Privy/Dynamic implement `wallet_signAuthorization`). A per-user vault contract (deposit MON → contract delegates → keeper compounds → user withdraws) therefore becomes the primary onboarding path for normal users; custodial-lite. The direct 7702 flow stays available for wallets that support it. Not yet built — see DISCUSSION §7.9.
 
 ---
 

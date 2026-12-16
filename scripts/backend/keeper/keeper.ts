@@ -22,6 +22,11 @@
 //   KEEPER_EPOCH_LENGTH     override the per-chain epoch length (defaults below)
 //   KEEPER_EPOCH_DELAY      override the per-chain delay-window length
 //
+//   Restake interval: each pair's min-interval gate is driven by the user's
+//   on-chain restakeIntervalSeconds (AutoCompound v2, read through the
+//   delegation) × the measured block cadence. 0 = keeper default (one
+//   compound per epoch).
+//
 //   Enrollment JSON: { "pairs": [{ "delegator": "0x…", "validatorId": 1 }] }
 import fs from "node:fs";
 import path from "node:path";
@@ -69,6 +74,25 @@ const EPOCH_GEOMETRY: Record<number, { length: number; delay: number }> = {
 };
 const EPOCH_LENGTH = Number(process.env.KEEPER_EPOCH_LENGTH ?? 0);
 const EPOCH_DELAY = Number(process.env.KEEPER_EPOCH_DELAY ?? 0);
+
+// fallback block cadence (blocks/second) while the live measurement warms up:
+// solonet ~3 bps (KNOWLEDGE.md §4), testnet/mainnet ~1 bps nominal
+const FALLBACK_BPS: Record<number, number> = { 20143: 3, 10143: 1, 143: 1 };
+
+/** Measured block cadence: re-anchors every ≥30 blocks, clamped to sane bounds.
+ * Keeps the last measured value between re-anchors (starts at the fallback). */
+function measureCadence(
+  block: bigint,
+  blockTs: bigint,
+  state: { anchor: { block: bigint; ts: bigint }; bps: number } | null,
+  fallbackBps: number,
+): { anchor: { block: bigint; ts: bigint }; bps: number } {
+  if (state && block > state.anchor.block + 30n && blockTs > state.anchor.ts) {
+    const bps = Number(block - state.anchor.block) / Number(blockTs - state.anchor.ts);
+    return { bps: Math.min(10, Math.max(0.1, bps)), anchor: { block, ts: blockTs } };
+  }
+  return state ?? { anchor: { block, ts: blockTs }, bps: fallbackBps };
+}
 
 interface Enrollment {
   pairs: { delegator: Address; validatorId: number }[];
@@ -151,6 +175,25 @@ async function readThroughDelegation(
   }
 }
 
+/** Reads the user's restake interval (seconds) through the delegated code. */
+async function readRestakeInterval(provider: Provider, delegator: Address): Promise<bigint> {
+  try {
+    const { data } = await provider.client.call({
+      to: delegator,
+      data: encodeFunctionData({ abi: autoCompoundAbi, functionName: "restakeIntervalSeconds", args: [] }),
+    });
+    if (!data) return 0n;
+    // single-output decodeFunctionResult returns the BARE value, not an array
+    return decodeFunctionResult({
+      abi: autoCompoundAbi,
+      functionName: "restakeIntervalSeconds",
+      data,
+    }) as bigint;
+  } catch {
+    return 0n; // no code / v1 implementation → keeper default
+  }
+}
+
 // ── state persistence ─────────────────────────────────────────────────────────
 
 function loadState(): State {
@@ -207,20 +250,31 @@ async function main() {
   const epochLength = EPOCH_LENGTH || geometry.length;
   const epochDelay = EPOCH_DELAY || geometry.delay;
 
-  const enrollment: Enrollment = JSON.parse(fs.readFileSync(ENROLLMENT_PATH, "utf8"));
-  if (enrollment.pairs.length === 0) throw new Error(`no pairs in ${ENROLLMENT_PATH}`);
+  // reloaded every loop: the UI backend (server.ts /enrollment) edits this file live.
+  // An empty set is fine — pairs arrive as users opt in through the UI.
+  const readEnrollment = (): Enrollment => {
+    const enrollment: Enrollment = JSON.parse(fs.readFileSync(ENROLLMENT_PATH, "utf8"));
+    if (enrollment.pairs.length === 0) {
+      l(`enrollment empty — waiting for pairs (the UI adds them via /enrollment)`);
+    }
+    return enrollment;
+  };
   const state = loadState();
 
   l(`\n═══ AutoCompound keeper ═══`);
   l(`chain id ${chainId} · epoch ${epochLength} blocks (delay ${epochDelay}) · margin ${MARGIN_BLOCKS} blocks`);
-  l(`enrollment: ${enrollment.pairs.length} pair(s) from ${ENROLLMENT_PATH}`);
+  l(`enrollment: live reload from ${ENROLLMENT_PATH}`);
   l(`keeper: ${keeper.address} · reserve ${formatEther(RESERVE)} MON · interval ${INTERVAL_MS / 1000}s\n`);
 
   let compounds = 0;
   const inFlight = new Set<string>();
+  const fallbackBps = FALLBACK_BPS[chainId] ?? 1;
+  let cadence: { anchor: { block: bigint; ts: bigint }; bps: number } | null = null;
 
   for (;;) {
     const block = await provider.client.getBlockNumber();
+    const blockTs = (await provider.client.getBlock()).timestamp;
+    cadence = measureCadence(block, blockTs, cadence, fallbackBps);
     const { epoch, inDelay } = await readEpoch(provider);
 
     // track the epoch boundary: on a fresh epoch, (re)anchor the start block
@@ -241,6 +295,7 @@ async function main() {
     const fees = await provider.client.estimateFeesPerGas();
     const gasCost = COMPOUND_GAS * fees.maxFeePerGas;
     const keeperBalance = await provider.client.getBalance({ address: keeper.address });
+    const enrollment = readEnrollment();
 
     for (const { delegator, validatorId: rawId } of enrollment.pairs) {
       const validatorId = BigInt(rawId);
@@ -249,6 +304,11 @@ async function main() {
 
       const code = (await provider.client.getCode({ address: delegator })) ?? "0x";
       const d = await readDelegator(provider, delegator, validatorId);
+      const intervalSeconds = await readRestakeInterval(provider, delegator);
+      const minIntervalBlocks =
+        intervalSeconds > 0n
+          ? BigInt(Math.max(2, Math.ceil(Number(intervalSeconds) * cadence.bps)))
+          : 0n; // 0 = keeper default (one compound per epoch)
       const pair: PairState = {
         delegator,
         validatorId,
@@ -258,6 +318,7 @@ async function main() {
         activeStake: d?.stake ?? 0n,
         unclaimedRewards: d?.unclaimed ?? 0n,
         lastCompoundBlock: BigInt(state.lastCompoundBlock[key] ?? 0),
+        minIntervalBlocks,
         inFlight: false,
       };
 
