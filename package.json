@@ -23,6 +23,8 @@
     "timing-matrix": "bun run scripts/backend/keeper/timing-matrix.ts",
     "gas-measure": "bun run scripts/backend/gas-measure.ts",
     "canonical-address": "bun run scripts/backend/canonical-address.ts",
+    "vault-address": "bun run scripts/backend/vault-address.ts",
+    "vault-demo": "bun run scripts/backend/vault-demo.ts",
     "localnet": "bash scripts/localnet.sh"
   },
   "dependencies": {

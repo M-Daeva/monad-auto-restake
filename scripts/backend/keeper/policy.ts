@@ -17,7 +17,8 @@ export interface EpochInfo {
 export interface PairState {
   delegator: Address;
   validatorId: bigint;
-  /** EOA carries delegated code (getCode non-empty) */
+  /** The target carries code (getCode non-empty): either a 7702-delegated EOA
+   * or a deployed per-user vault (spec §7) — the keeper treats them the same. */
   delegated: boolean;
   autoCompoundEnabled: boolean;
   validatorExcluded: boolean;

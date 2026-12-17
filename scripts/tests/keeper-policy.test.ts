@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { decide, type EpochInfo, type Economics, type PairState } from "../backend/keeper/policy";
 
 const DELEGATOR = "0x1111111111111111111111111111111111111111";
+const VAULT = "0x2222222222222222222222222222222222222222";
 
 const epoch = (over: Partial<EpochInfo> = {}): EpochInfo => ({
   epoch: 128n,
@@ -40,6 +41,13 @@ const economics = (over: Partial<Economics> = {}): Economics => ({
 describe("keeper policy gates", () => {
   it("compounds a healthy pair inside the window", () => {
     const d = decide(pair(), epoch(), economics());
+    expect(d).toEqual({ action: "compound", reason: "ok" });
+  });
+
+  it("compounds a vault pair exactly like a 7702 pair (spec §7)", () => {
+    // the keeper targets the deployed vault: it carries code (delegated = true)
+    // and its config/stake reads resolve against the vault address
+    const d = decide(pair({ delegator: VAULT }), epoch(), economics());
     expect(d).toEqual({ action: "compound", reason: "ok" });
   });
 

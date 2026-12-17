@@ -13,9 +13,16 @@
 //                                tx from the server's signer (third-party
 //                                submission — the user signs, the server pays
 //                                gas; spec §3.1 / D8: plain current nonce)
+//   GET    /vault/address        ?owner=0x… → the owner's per-user vault
+//                                (derived + deployed state + factory payload)
+//   POST   /vault/deploy         { "owner": "0x…" } → deploy the owner's vault
+//                                via the CREATE2 factory (admin pays gas,
+//                                idempotent; spec §7 fallback)
 //   GET    /enrollment           the keeper's enrollment set (pairs)
-//   POST   /enrollment           { "delegator": "0x…", "validatorId": 1 } — add
-//   DELETE /enrollment           { "delegator": "0x…", "validatorId": 1 } — remove
+//   POST   /enrollment           { "delegator": "0x…", "validatorId": 1,
+//                                "vault": "0x…"? } — add (vault = spec §7 pair)
+//   DELETE /enrollment           { "delegator": "0x…", "validatorId": 1,
+//                                "vault": "0x…"? } — remove
 //
 // The enrollment file is shared with the keeper (KEEPER_ENROLLMENT, default
 // scripts/backend/keeper-enrollment.json); the keeper re-reads it every loop.
@@ -53,6 +60,7 @@ import {
   waitForBalanceVisibility,
 } from "../common";
 import { deriveCanonicalAddress } from "./canonical-address";
+import { deriveVaultAddress, deployVault, vaultStatus } from "./vault-address";
 import { loadAdminSigner } from "./signer.node";
 import { getRpc } from "./utils";
 
@@ -95,7 +103,9 @@ function makeMutex() {
 // ── enrollment ───────────────────────────────────────────────────────────────
 
 interface Enrollment {
-  pairs: { delegator: Address; validatorId: number }[];
+  /** delegator = the user's EOA. vault = optional per-user vault (spec §7):
+   * when present, the keeper calls compoundFor on the vault instead. */
+  pairs: { delegator: Address; vault?: Address; validatorId: number }[];
 }
 
 function readEnrollment(): Enrollment {
@@ -298,28 +308,75 @@ async function main() {
           }, cors);
         }
 
+        // ── vault (spec §7 fallback) ───────────────────────────────────────
+        if (req.method === "GET" && url.pathname === "/vault/address") {
+          const owner = url.searchParams.get("owner") ?? "";
+          if (!isAddress(owner)) return json(400, { error: "need ?owner=0x…" }, cors);
+          const status = await vaultStatus(provider, getAddress(owner));
+          return json(200, {
+            owner: status.owner,
+            vault: status.vault,
+            deployed: status.deployed,
+            codeMatches: status.codeMatches,
+            deployData: status.deployData,
+          }, cors);
+        }
+        if (req.method === "POST" && url.pathname === "/vault/deploy") {
+          const body = (await readBody(req)) as { owner?: string };
+          if (!body.owner || !isAddress(body.owner)) {
+            return json(400, { error: "need { owner: '0x…' }" }, cors);
+          }
+          const owner = getAddress(body.owner);
+          const result = await withTxLock(() => deployVault(NETWORK, owner));
+          return json(200, {
+            owner,
+            vault: result.vault,
+            alreadyDeployed: result.alreadyDeployed,
+            txHash: result.txHash ?? null,
+          }, cors);
+        }
+
         // ── enrollment ─────────────────────────────────────────────────────
         if (req.method === "GET" && url.pathname === "/enrollment") {
           return json(200, { pairs: readEnrollment().pairs }, cors);
         }
         if ((req.method === "POST" || req.method === "DELETE") && url.pathname === "/enrollment") {
-          const body = (await readBody(req)) as { delegator?: string; validatorId?: number };
+          const body = (await readBody(req)) as {
+            delegator?: string;
+            vault?: string;
+            validatorId?: number;
+          };
           if (!body.delegator || !isAddress(body.delegator) || !Number.isInteger(body.validatorId)) {
             return json(400, { error: "need { delegator: '0x…', validatorId: <uint64> }" }, cors);
           }
           const delegator = getAddress(body.delegator);
+          // a vault pair must name the vault derived from the delegator —
+          // anything else would enroll a keeper call to the wrong contract
+          const vault =
+            body.vault !== undefined
+              ? (() => {
+                  if (!isAddress(body.vault)) throw new Error("vault must be an address");
+                  const derived = deriveVaultAddress(delegator);
+                  if (getAddress(body.vault) !== derived) {
+                    throw new Error(
+                      `vault ${body.vault} is not the canonical vault for delegator ${delegator} (derived: ${derived})`,
+                    );
+                  }
+                  return derived;
+                })()
+              : undefined;
+          const samePair = (p: Enrollment["pairs"][number]) =>
+            p.delegator.toLowerCase() === delegator.toLowerCase() &&
+            (p.vault ?? "").toLowerCase() === (vault ?? "").toLowerCase() &&
+            p.validatorId === body.validatorId;
           const enrollment = readEnrollment();
-          const exists = enrollment.pairs.some(
-            (p) => p.delegator.toLowerCase() === delegator.toLowerCase() && p.validatorId === body.validatorId,
-          );
+          const exists = enrollment.pairs.some(samePair);
           if (req.method === "POST" && !exists) {
-            enrollment.pairs.push({ delegator, validatorId: body.validatorId! });
+            enrollment.pairs.push({ delegator, ...(vault ? { vault } : {}), validatorId: body.validatorId! });
             writeEnrollment(enrollment);
           }
           if (req.method === "DELETE" && exists) {
-            enrollment.pairs = enrollment.pairs.filter(
-              (p) => !(p.delegator.toLowerCase() === delegator.toLowerCase() && p.validatorId === body.validatorId),
-            );
+            enrollment.pairs = enrollment.pairs.filter((p) => !samePair(p));
             writeEnrollment(enrollment);
           }
           return json(200, { pairs: enrollment.pairs }, cors);

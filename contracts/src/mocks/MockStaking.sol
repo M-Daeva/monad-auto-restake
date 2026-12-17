@@ -32,6 +32,22 @@ contract MockStaking {
     bool public compoundReverts;
     bool public compoundReturnsFalse;
 
+    address public lastDelegateSender;
+    uint64 public lastDelegateValidatorId;
+    uint256 public lastDelegateValue;
+    bool public delegateReturnsFalse;
+
+    address public lastUndelegateSender;
+    uint64 public lastUndelegateValidatorId;
+    uint256 public lastUndelegateAmount;
+    uint8 public lastUndelegateWithdrawId;
+    bool public undelegateReturnsFalse;
+
+    address public lastWithdrawSender;
+    uint64 public lastWithdrawValidatorId;
+    uint8 public lastWithdrawWithdrawId;
+    bool public withdrawReturnsFalse;
+
     uint64 public currentEpoch;
     bool public inDelayPeriod;
 
@@ -70,6 +86,18 @@ contract MockStaking {
         compoundReturnsFalse = returnsFalse_;
     }
 
+    function setDelegateBehavior(bool returnsFalse_) external {
+        delegateReturnsFalse = returnsFalse_;
+    }
+
+    function setUndelegateBehavior(bool returnsFalse_) external {
+        undelegateReturnsFalse = returnsFalse_;
+    }
+
+    function setWithdrawBehavior(bool returnsFalse_) external {
+        withdrawReturnsFalse = returnsFalse_;
+    }
+
     // ── precompile surface ─────────────────────────────────────────────────────
 
     function compound(uint64 validatorId) external returns (bool success) {
@@ -89,7 +117,33 @@ contract MockStaking {
         return true;
     }
 
-    function delegate(uint64) external payable returns (bool success) {
+    function delegate(uint64 validatorId) external payable returns (bool success) {
+        lastDelegateSender = msg.sender;
+        lastDelegateValidatorId = validatorId;
+        lastDelegateValue = msg.value;
+        if (delegateReturnsFalse) return false;
+        Delegator storage d = delegators[validatorId][msg.sender];
+        d.stake += msg.value;
+        return true;
+    }
+
+    function undelegate(uint64 validatorId, uint256 amount, uint8 withdrawId)
+        external
+        returns (bool success)
+    {
+        lastUndelegateSender = msg.sender;
+        lastUndelegateValidatorId = validatorId;
+        lastUndelegateAmount = amount;
+        lastUndelegateWithdrawId = withdrawId;
+        if (undelegateReturnsFalse) return false;
+        return true;
+    }
+
+    function withdraw(uint64 validatorId, uint8 withdrawId) external returns (bool success) {
+        lastWithdrawSender = msg.sender;
+        lastWithdrawValidatorId = validatorId;
+        lastWithdrawWithdrawId = withdrawId;
+        if (withdrawReturnsFalse) return false;
         return true;
     }
 

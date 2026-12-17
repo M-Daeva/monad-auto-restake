@@ -2,7 +2,18 @@
   "_note": "Managed by server.ts (network MonadLocalnet). The keeper reloads this file every loop.",
   "pairs": [
     {
-      "delegator": "0x08dc2c2B87D25AeFA71B93Ad70F238Cfda5123A0",
+      "delegator": "0xaBa59b07e7995218bb1F4F9bf4F3bFc9533f15e1",
+      "vault": "0x1eA68A41AB8ea9710Ea64F94a7c8430B157BEB06",
+      "validatorId": 1
+    },
+    {
+      "delegator": "0xb3dCA04196eee25fc65A8EEB01E6130DA5D11015",
+      "vault": "0x0C83933ED54a281b7c3bf07ED951c7339e769Be8",
+      "validatorId": 1
+    },
+    {
+      "delegator": "0x96D5BE183cC6620De181D01904E563efcd0ca630",
+      "vault": "0x3D51692e8477A419236bcabFd31562ED4b664585",
       "validatorId": 1
     }
   ]

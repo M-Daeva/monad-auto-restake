@@ -28,6 +28,10 @@
 //   compound per epoch).
 //
 //   Enrollment JSON: { "pairs": [{ "delegator": "0x…", "validatorId": 1 }] }
+//   Vault pairs (spec §7 fallback): { "pairs": [{ "delegator": "0x…owner",
+//   "vault": "0x…", "validatorId": 1 }] } — the keeper calls compoundFor on the
+//   VAULT (the vault is the delegator), reads config from the vault, and keeps
+//   per-(vault, validator) state. Plain pairs keep the 7702 path unchanged.
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -95,7 +99,10 @@ function measureCadence(
 }
 
 interface Enrollment {
-  pairs: { delegator: Address; validatorId: number }[];
+  /** delegator = the user's EOA (owner). vault = optional per-user vault
+   * (spec §7): when present, the vault is the call target and the staking
+   * delegator; when absent, the pair is a 7702-delegated EOA. */
+  pairs: { delegator: Address; vault?: Address; validatorId: number }[];
 }
 
 interface State {
@@ -297,24 +304,27 @@ async function main() {
     const keeperBalance = await provider.client.getBalance({ address: keeper.address });
     const enrollment = readEnrollment();
 
-    for (const { delegator, validatorId: rawId } of enrollment.pairs) {
+    for (const { delegator, vault, validatorId: rawId } of enrollment.pairs) {
       const validatorId = BigInt(rawId);
-      const key = pairKey(delegator, validatorId);
+      // vault pair → call + read the VAULT (the vault is the staking delegator);
+      // plain pair → 7702-delegated EOA (unchanged behavior)
+      const target = vault ?? delegator;
+      const key = pairKey(target, validatorId);
       if (inFlight.has(key)) continue; // gate 4
 
-      const code = (await provider.client.getCode({ address: delegator })) ?? "0x";
-      const d = await readDelegator(provider, delegator, validatorId);
-      const intervalSeconds = await readRestakeInterval(provider, delegator);
+      const code = (await provider.client.getCode({ address: target })) ?? "0x";
+      const d = await readDelegator(provider, target, validatorId);
+      const intervalSeconds = await readRestakeInterval(provider, target);
       const minIntervalBlocks =
         intervalSeconds > 0n
           ? BigInt(Math.max(2, Math.ceil(Number(intervalSeconds) * cadence.bps)))
           : 0n; // 0 = keeper default (one compound per epoch)
       const pair: PairState = {
-        delegator,
+        delegator: target,
         validatorId,
         delegated: code !== "0x",
-        autoCompoundEnabled: await readThroughDelegation(provider, delegator, "autoCompoundEnabled", []),
-        validatorExcluded: await readThroughDelegation(provider, delegator, "validatorExcluded", [validatorId]),
+        autoCompoundEnabled: await readThroughDelegation(provider, target, "autoCompoundEnabled", []),
+        validatorExcluded: await readThroughDelegation(provider, target, "validatorExcluded", [validatorId]),
         activeStake: d?.stake ?? 0n,
         unclaimedRewards: d?.unclaimed ?? 0n,
         lastCompoundBlock: BigInt(state.lastCompoundBlock[key] ?? 0),
@@ -344,7 +354,7 @@ async function main() {
         const receipt = await handleTx(
           provider,
           {
-            to: delegator,
+            to: target,
             data: encodeFunctionData({
               abi: autoCompoundAbi,
               functionName: "compoundFor",
@@ -379,7 +389,8 @@ async function main() {
         compounds += 1;
         l(`✓ compounded ${key.slice(0, 12)}… block #${receipt.blockNumber} · gas ${receipt.gasUsed}`);
         l(`  FEE-CLAIM (V1, off-chain): validator ${validatorId} owes keeper for` +
-          ` delegator ${delegator} · epoch ${epoch} · gas ${receipt.gasUsed} × ${formatEther(fees.maxFeePerGas)} MON`);
+          ` delegator ${delegator} (${vault ? `vault ${vault}` : "7702 EOA"}) · epoch ${epoch} · ` +
+          `gas ${receipt.gasUsed} × ${formatEther(fees.maxFeePerGas)} MON`);
       } catch (error) {
         l(`  compound failed (skip this round): ${(error as Error).message.split("\n")[0]}`);
       } finally {
