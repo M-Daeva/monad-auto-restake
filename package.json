@@ -1,7 +1,7 @@
 {
   "name": "evm-boilerplate",
   "version": "1.0.0",
-  "description": "Monad auto-restake: EIP-7702 AutoCompound + keeper, viem client/tx pipeline",
+  "description": "Monad auto-restake: per-user AutoCompoundVault + keeper, viem client/tx pipeline",
   "type": "module",
   "private": true,
   "volta": {
@@ -16,13 +16,10 @@
     "typecheck": "tsc --noEmit",
     "app": "bun run scripts/backend/core.ts",
     "staking-demo": "bun run scripts/backend/staking-demo.ts",
-    "autocompound-demo": "bun run scripts/backend/autocompound-demo.ts",
-    "7702-probe": "bun run scripts/backend/7702-probe.ts",
     "keeper": "bun run scripts/backend/keeper/keeper.ts",
     "server": "bun run scripts/backend/server.ts",
     "timing-matrix": "bun run scripts/backend/keeper/timing-matrix.ts",
     "gas-measure": "bun run scripts/backend/gas-measure.ts",
-    "canonical-address": "bun run scripts/backend/canonical-address.ts",
     "vault-address": "bun run scripts/backend/vault-address.ts",
     "vault-demo": "bun run scripts/backend/vault-demo.ts",
     "localnet": "bash scripts/localnet.sh"

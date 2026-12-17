@@ -5,11 +5,11 @@ import {Test} from "forge-std/Test.sol";
 import {AutoCompoundVault} from "../src/AutoCompoundVault.sol";
 import {MockStaking} from "../src/mocks/MockStaking.sol";
 
-/// @title AutoCompoundVaultTest — unit tests for the spec §7 vault fallback
-/// @notice The vault is the delegator itself (no EIP-7702): the staking
-/// precompile is mocked by `vm.etch`ing MockStaking's code at 0x…1000 (its
-/// real address), and the mock resolves delegators by msg.sender — so these
-/// tests prove the compound executes in the VAULT's context, not the keeper's.
+/// @title AutoCompoundVaultTest — unit tests for the per-user vault (spec §3)
+/// @notice The vault is the delegator itself: the staking precompile is mocked
+/// by `vm.etch`ing MockStaking's code at 0x…1000 (its real address), and the
+/// mock resolves delegators by msg.sender — so these tests prove the compound
+/// executes in the VAULT's context, not the keeper's.
 /// Integration against the REAL precompile lives in scripts/backend (solonet).
 contract AutoCompoundVaultTest is Test {
     AutoCompoundVault public vault;

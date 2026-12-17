@@ -2,10 +2,7 @@
 pragma solidity 0.8.30;
 
 /// @title AutoCompoundVault — per-user vault for auto-restaking Monad staking rewards
-/// @notice The spec §7 fallback for wallets that cannot sign EIP-7702 authorizations
-/// (no mainstream extension wallet can, as of 2026 — Rabby blocks eth_sign and type-4
-/// sends, MetaMask rejects external type-4). Instead of attaching AutoCompound code to
-/// the user's EOA, the user gets a dedicated vault contract:
+/// @notice The user gets a dedicated vault contract:
 ///
 ///   deposit → the vault calls delegate() from ITS OWN context → the vault IS the
 ///   delegator (the staking precompile resolves by msg.sender) → a permissionless
@@ -20,13 +17,12 @@ pragma solidity 0.8.30;
 /// path, no owner change (owner is immutable — for upgrade/ownership concerns the
 /// user simply deploys a fresh vault).
 ///
-/// Config storage mirrors AutoCompound's layout so keeper reads use the same
-/// selectors against either target:
+/// Config storage layout:
 ///   slot 0: autoCompoundEnabled     (bool)
 ///   slot 1: validatorExcluded       (mapping(uint64 => bool))
 ///   slot 2: restakeIntervalSeconds  (uint64 — 0 = keeper default, once per epoch)
 ///
-/// Security invariants (mirroring AutoCompound's, spec §3.5):
+/// Security invariants (spec §3.5):
 ///   INV-1: value leaves the vault only through owner-called withdrawTo(). The
 ///          precompile ops move value vault → staking (recoverable by the owner
 ///          via undelegate/withdraw) and staking → vault.

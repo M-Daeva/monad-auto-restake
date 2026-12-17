@@ -19,7 +19,7 @@ const epoch = (over: Partial<EpochInfo> = {}): EpochInfo => ({
 const pair = (over: Partial<PairState> = {}): PairState => ({
   delegator: DELEGATOR,
   validatorId: 1n,
-  delegated: true,
+  vaultDeployed: true,
   autoCompoundEnabled: true,
   validatorExcluded: false,
   activeStake: 1_000n,
@@ -44,15 +44,15 @@ describe("keeper policy gates", () => {
     expect(d).toEqual({ action: "compound", reason: "ok" });
   });
 
-  it("compounds a vault pair exactly like a 7702 pair (spec §7)", () => {
-    // the keeper targets the deployed vault: it carries code (delegated = true)
-    // and its config/stake reads resolve against the vault address
+  it("compounds a healthy vault pair (spec §3)", () => {
+    // the keeper targets the deployed vault: it carries code and its
+    // config/stake reads resolve against the vault address
     const d = decide(pair({ delegator: VAULT }), epoch(), economics());
     expect(d).toEqual({ action: "compound", reason: "ok" });
   });
 
-  it("skips pairs whose EOA is not delegated (code empty)", () => {
-    expect(decide(pair({ delegated: false }), epoch(), economics()).reason).toBe("not-delegated");
+  it("skips pairs whose vault is not deployed (code empty)", () => {
+    expect(decide(pair({ vaultDeployed: false }), epoch(), economics()).reason).toBe("not-deployed");
   });
 
   it("skips when auto-compound is disabled", () => {
@@ -170,12 +170,12 @@ describe("keeper policy gates", () => {
   });
 
   it("gate order: state gates precede timing gates (cheapest first)", () => {
-    // undelegated pair inside the delay window → not-delegated, not delay-window
+    // undeployed vault pair inside the delay window → not-deployed, not delay-window
     const d = decide(
-      pair({ delegated: false }),
+      pair({ vaultDeployed: false }),
       epoch({ inDelay: true }),
       economics({ keeperBalance: 0n }),
     );
-    expect(d.reason).toBe("not-delegated");
+    expect(d.reason).toBe("not-deployed");
   });
 });

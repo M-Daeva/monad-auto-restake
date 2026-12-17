@@ -13,8 +13,7 @@ interface Target {
 }
 
 const TARGETS: Target[] = [
-  { artifact: "AutoCompound.sol/AutoCompound.json", name: "autoCompound", withBytecode: true },
-  // the spec §7 vault fallback (per-user vault; see scripts/backend/vault-address.ts)
+  // the per-user vault (the delegator; see scripts/backend/vault-address.ts)
   { artifact: "AutoCompoundVault.sol/AutoCompoundVault.json", name: "autoCompoundVault", withBytecode: true },
   // mocks: deployed through CREATE2 at deterministic local addresses (config/tokens.ts)
   { artifact: "MockERC20.sol/MockERC20.json", name: "mockErc20", withBytecode: true },

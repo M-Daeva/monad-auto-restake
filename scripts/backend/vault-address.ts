@@ -1,17 +1,14 @@
-// vault-address.ts — derive + deploy the per-user AutoCompoundVault (spec §7).
+// vault-address.ts — derive + deploy the per-user AutoCompoundVault (spec §3).
 //
 //   bun run vault-address 0x…owner
 //   VAULT_OWNER=0x… DEPLOY_VAULT=1 DEPLOY_NETWORK=MonadLocalnet bun run vault-address
 //
-// The vault fallback is the primary onboarding path for extension wallets (no
-// mainstream extension wallet can produce a 7702 authorization, 2026-12-16):
-// instead of attaching AutoCompound to the EOA, the user gets a dedicated vault
-// contract. The vault is the DELEGATOR itself (the staking precompile resolves
-// by msg.sender), so a permissionless keeper can compound for the user by
-// calling compoundFor() on the vault — no 7702 involved, plain txs for
-// everything.
+// The user gets a dedicated vault contract: the vault is the DELEGATOR itself
+// (the staking precompile resolves by msg.sender), so a permissionless keeper
+// can compound for the user by calling compoundFor() on the vault — plain
+// wallet txs for everything, any wallet works.
 //
-// Deterministic CREATE2, same machinery as canonical-address.ts:
+// Deterministic CREATE2:
 //   factory:  Arachnid's CREATE2 proxy 0x4e59b44847b379578588920cA78FbF26c0B4956C
 //             (present on Ethereum, the L2s and Monad testnet; localnet verified)
 //   salt:     keccak256("monad-auto-restake/AutoCompoundVault/v1" ‖ owner)
@@ -164,7 +161,7 @@ async function main() {
   const { initCode } = vaultInitCode(ownerAddress);
   const { data: deployData } = vaultDeployData(ownerAddress);
 
-  console.log("\n═══ AutoCompoundVault (per-user, spec §7) ═══\n");
+  console.log("\n═══ AutoCompoundVault (per-user, spec §3) ═══\n");
   console.log(`owner:      ${ownerAddress}`);
   console.log(`factory:    ${CREATE2_FACTORY}`);
   console.log(`salt:       keccak256("${VAULT_SALT_PREFIX}" ‖ owner)`);

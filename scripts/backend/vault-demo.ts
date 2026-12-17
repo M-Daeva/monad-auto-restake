@@ -1,11 +1,11 @@
-// scripts/backend/vault-demo.ts — end-to-end AutoCompoundVault (spec §7) demo
+// scripts/backend/vault-demo.ts — end-to-end AutoCompoundVault (spec §3) demo
 // against the local Monad solonet: the REAL staking precompile, chain id 20143.
 //
 //   bun run vault-demo
 //
-// The vault fallback — the onboarding path for extension wallets (no
-// mainstream extension wallet can sign a 7702 authorization, 2026-12-16).
-// NO 7702 anywhere: the vault contract is the DELEGATOR itself, every user
+// The onboarding path for every wallet:
+// every user step is a plain transaction.
+// The vault contract is the DELEGATOR itself, every user
 // step is a plain transaction.
 //
 // Flow (docs/autocompound-spec.md §7):
@@ -200,7 +200,7 @@ async function main() {
   });
   let gasSpent = 0n;
 
-  l("\n═══ Monad localnet AutoCompoundVault (spec §7 fallback) demo ═══\n");
+  l("\n═══ Monad localnet AutoCompoundVault (spec §3) demo ═══\n");
 
   // 0. sanity: chain + validator registration
   const chainId = await provider.client.getChainId();
@@ -312,8 +312,8 @@ async function main() {
   l("\n6. keeper calls compoundFor(1) on the vault …");
   const compoundReceipt = await sendVault(provider, admin, vault, "compoundFor", [VALIDATOR_ID]);
   gasSpent += compoundReceipt.gasUsed * compoundReceipt.effectiveGasPrice;
-  l(`   ✓ tx succeeded — charged gas limit ${compoundReceipt.gasUsed} (no 7702 wrapper:`);
-  l(`     keeper → vault → precompile compound; compare 558,974 for the 7702 path)`);
+  l(`   ✓ tx succeeded — charged gas limit ${compoundReceipt.gasUsed} (keeper →`);
+  l(`     vault → precompile compound)`);
   l(gasLine(compoundReceipt));
   for (const log of compoundReceipt.logs) {
     try {
@@ -408,7 +408,7 @@ async function main() {
   l(`owner:      ${user.address}`);
   l(`round trip: deploy → deposit → delegate → keeper compound → pause/resume →`);
   l(`            undelegate → withdraw → withdrawTo (full principal + rewards back)`);
-  l(`no 7702:    every user step was a plain transaction — any extension wallet works`);
+  l(`plain txs:  every user step was a plain transaction — any extension wallet works`);
   l(`total gas:  ${fmt(gasSpent)}  (demo's own txs; the keeper's compoundFor is not a user cost)`);
   l(`keeper:     compoundFor executed against the REAL precompile in the VAULT's`);
   l(`            context (sender-scoped compounding without touching the user's EOA)\n`);

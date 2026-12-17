@@ -1,28 +1,23 @@
-// server.ts — the UI backend: faucet, EIP-7702 relay, keeper enrollment API.
+// server.ts — the UI backend: faucet, vault deploy/derivation, keeper enrollment.
 //
 //   bun run server
 //
 // One process serves ONE network. The UI talks to one server per deployment
 // (localnet on the VPS, testnet, …). Endpoints:
 //
-//   GET    /info                 network, chain id, canonical AutoCompound,
-//                                faucet policy, keeper (signer) address, epoch
+//   GET    /info                 network, chain id, faucet policy, keeper
+//                                (signer) address, epoch
 //   POST   /faucet               { "address": "0x…" } → drip MON to the address
-//   POST   /relay/authorization  { "authorization": {chainId, contractAddress,
-//                                nonce, yParity, r, s} } → submit a type-0x04
-//                                tx from the server's signer (third-party
-//                                submission — the user signs, the server pays
-//                                gas; spec §3.1 / D8: plain current nonce)
 //   GET    /vault/address        ?owner=0x… → the owner's per-user vault
 //                                (derived + deployed state + factory payload)
 //   POST   /vault/deploy         { "owner": "0x…" } → deploy the owner's vault
 //                                via the CREATE2 factory (admin pays gas,
-//                                idempotent; spec §7 fallback)
+//                                idempotent; spec §3)
 //   GET    /enrollment           the keeper's enrollment set (pairs)
-//   POST   /enrollment           { "delegator": "0x…", "validatorId": 1,
-//                                "vault": "0x…"? } — add (vault = spec §7 pair)
-//   DELETE /enrollment           { "delegator": "0x…", "validatorId": 1,
-//                                "vault": "0x…"? } — remove
+//   POST   /enrollment           { "delegator": "0x…", "vault": "0x…",
+//                                "validatorId": 1 } — add a vault pair
+//   DELETE /enrollment           { "delegator": "0x…", "vault": "0x…",
+//                                "validatorId": 1 } — remove
 //
 // The enrollment file is shared with the keeper (KEEPER_ENROLLMENT, default
 // scripts/backend/keeper-enrollment.json); the keeper re-reads it every loop.
@@ -38,18 +33,12 @@
 import { dirname, join } from "node:path";
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import {
-  createWalletClient,
   decodeFunctionResult,
   encodeFunctionData,
   getAddress,
-  http,
   isAddress,
-  isHex,
   parseEther,
-  zeroAddress,
   type Address,
-  type Authorization,
-  type Hex,
 } from "viem";
 import {
   createProvider,
@@ -59,7 +48,6 @@ import {
   STAKING_PRECOMPILE,
   waitForBalanceVisibility,
 } from "../common";
-import { deriveCanonicalAddress } from "./canonical-address";
 import { deriveVaultAddress, deployVault, vaultStatus } from "./vault-address";
 import { loadAdminSigner } from "./signer.node";
 import { getRpc } from "./utils";
@@ -79,8 +67,6 @@ const ENROLLMENT_PATH =
   process.env.KEEPER_ENROLLMENT ??
   new URL("./keeper-enrollment.json", import.meta.url).pathname;
 
-const AUTO_COMPOUND = deriveCanonicalAddress();
-
 // per-chain epoch geometry (mirrors keeper.ts; localnet fast-epoch override)
 const EPOCH_GEOMETRY: Record<number, { length: number; delay: number }> = {
   20143: { length: 100, delay: 50 },
@@ -90,7 +76,7 @@ const EPOCH_GEOMETRY: Record<number, { length: number; delay: number }> = {
 
 // ── tx serialization ─────────────────────────────────────────────────────────
 
-/** Serializes faucet/relay txs so concurrent requests don't race on nonces. */
+/** Serializes faucet/vault txs so concurrent requests don't race on nonces. */
 function makeMutex() {
   let chain: Promise<unknown> = Promise.resolve();
   return <T>(fn: () => Promise<T>): Promise<T> => {
@@ -103,9 +89,10 @@ function makeMutex() {
 // ── enrollment ───────────────────────────────────────────────────────────────
 
 interface Enrollment {
-  /** delegator = the user's EOA. vault = optional per-user vault (spec §7):
-   * when present, the keeper calls compoundFor on the vault instead. */
-  pairs: { delegator: Address; vault?: Address; validatorId: number }[];
+  /** delegator = the user's EOA (owner; display + fee-claim only).
+   * vault = the per-user vault (spec §3): the keeper calls compoundFor on the
+   * vault — the vault is the staking delegator. */
+  pairs: { delegator: Address; vault: Address; validatorId: number }[];
 }
 
 function readEnrollment(): Enrollment {
@@ -161,19 +148,6 @@ async function main() {
   const chainId = await client.getChainId();
   const geometry = EPOCH_GEOMETRY[chainId];
   if (!geometry) throw new Error(`no epoch geometry for chain id ${chainId}`);
-  const code = (await client.getCode({ address: AUTO_COMPOUND })) ?? "0x";
-  if (code === "0x" && NETWORK !== Network.Monad) {
-    console.warn(
-      `⚠ AutoCompound canonical ${AUTO_COMPOUND} is EMPTY on ${NETWORK} — ` +
-        `deploy it first: DEPLOY_CANONICAL=1 DEPLOY_NETWORK=${NETWORK} bun run canonical-address`,
-    );
-  }
-
-  const wallet = createWalletClient({
-    account: signer,
-    chain: provider.chain,
-    transport: http(getRpc(NETWORK)),
-  });
 
   // per-address faucet cooldown
   const faucetCooldown = new Map<Address, number>();
@@ -181,7 +155,6 @@ async function main() {
   console.log(`\n═══ monad-auto-restake server ═══`);
   console.log(`network ${NETWORK} · chain id ${chainId} · rpc ${getRpc(NETWORK)}`);
   console.log(`signer/keeper ${signer.address} · port ${PORT}`);
-  console.log(`AutoCompound ${AUTO_COMPOUND} (${code === "0x" ? "NOT deployed" : "deployed"})`);
   console.log(`faucet ${FAUCET_ENABLED ? `enabled: ${FAUCET_AMOUNT_MON} MON / ${FAUCET_COOLDOWN_SEC}s per address` : "disabled"}`);
   console.log(`enrollment ${ENROLLMENT_PATH}`);
   if (STATIC_DIR) console.log(`static UI ${STATIC_DIR}`);
@@ -217,8 +190,6 @@ async function main() {
             chainId,
             block: block.toString(),
             epoch: epoch === null ? null : { epoch: epoch.toString(), inDelay, length: geometry.length, delay: geometry.delay },
-            autoCompound: AUTO_COMPOUND,
-            autoCompoundDeployed: code !== "0x",
             faucet: { enabled: FAUCET_ENABLED, amountMon: FAUCET_AMOUNT_MON, cooldownSec: FAUCET_COOLDOWN_SEC },
             keeper: signer.address,
             enrollment: readEnrollment().pairs,
@@ -251,64 +222,7 @@ async function main() {
           return json(200, { txHash: receipt.transactionHash, amountMon: FAUCET_AMOUNT_MON, address }, cors);
         }
 
-        // ── 7702 relay ─────────────────────────────────────────────────────
-        if (req.method === "POST" && url.pathname === "/relay/authorization") {
-          // the authorization arrives in viem's SignedAuthorization shape
-          // (field `address` — the EIP-7702 wire name `contractAddress` is only
-          // used in the JSON-RPC wallet_signAuthorization params)
-          const body = (await readBody(req)) as { authorization?: Partial<Authorization> };
-          const a = body.authorization;
-          if (
-            !a ||
-            typeof a.chainId !== "number" ||
-            !isAddress(a.address as Address) ||
-            typeof a.nonce !== "number" ||
-            typeof a.yParity !== "number" ||
-            !isHex(a.r as Hex) ||
-            !isHex(a.s as Hex)
-          ) {
-            return json(400, { error: "malformed authorization" }, cors);
-          }
-          if (a.chainId !== chainId) {
-            return json(400, { error: `authorization chain id ${a.chainId} ≠ server chain id ${chainId}` }, cors);
-          }
-          const target = getAddress(a.address as Address);
-          // only AutoCompound attaches / empty-designator revocations — bounds
-          // what a hostile caller can make the server pay gas for
-          if (target !== AUTO_COMPOUND && target !== zeroAddress) {
-            return json(400, { error: "authorization target is not the canonical AutoCompound (or zero = revocation)" }, cors);
-          }
-          if (a.nonce < 0 || !Number.isInteger(a.nonce)) {
-            return json(400, { error: "invalid nonce" }, cors);
-          }
-
-          const authorization = {
-            address: target,
-            chainId: a.chainId,
-            nonce: a.nonce,
-            yParity: a.yParity,
-            r: a.r as Hex,
-            s: a.s as Hex,
-          } as Authorization;
-
-          const hash = await withTxLock(() =>
-            wallet.sendTransaction({
-              to: signer.address,
-              value: 0n,
-              data: "0x",
-              authorizationList: [authorization],
-            }),
-          );
-          const receipt = await client.waitForTransactionReceipt({ hash, confirmations: 1 });
-          return json(200, {
-            txHash: hash,
-            blockNumber: receipt.blockNumber.toString(),
-            status: receipt.status,
-            authorityNonce: a.nonce,
-          }, cors);
-        }
-
-        // ── vault (spec §7 fallback) ───────────────────────────────────────
+        // ── vault (spec §3) ─────────────────────────────────────────────────
         if (req.method === "GET" && url.pathname === "/vault/address") {
           const owner = url.searchParams.get("owner") ?? "";
           if (!isAddress(owner)) return json(400, { error: "need ?owner=0x…" }, cors);
@@ -350,29 +264,27 @@ async function main() {
             return json(400, { error: "need { delegator: '0x…', validatorId: <uint64> }" }, cors);
           }
           const delegator = getAddress(body.delegator);
-          // a vault pair must name the vault derived from the delegator —
-          // anything else would enroll a keeper call to the wrong contract
-          const vault =
-            body.vault !== undefined
-              ? (() => {
-                  if (!isAddress(body.vault)) throw new Error("vault must be an address");
-                  const derived = deriveVaultAddress(delegator);
-                  if (getAddress(body.vault) !== derived) {
-                    throw new Error(
-                      `vault ${body.vault} is not the canonical vault for delegator ${delegator} (derived: ${derived})`,
-                    );
-                  }
-                  return derived;
-                })()
-              : undefined;
+          // every pair is a vault pair: the vault must be the one derived from
+          // the delegator — anything else would enroll a keeper call to the
+          // wrong contract
+          const derived = deriveVaultAddress(delegator);
+          if (!body.vault || !isAddress(body.vault)) {
+            return json(400, { error: "need { vault: '0x…' } — the vault derived from the delegator" }, cors);
+          }
+          if (getAddress(body.vault) !== derived) {
+            return json(400, {
+              error: `vault ${body.vault} is not the canonical vault for delegator ${delegator} (derived: ${derived})`,
+            }, cors);
+          }
+          const vault = derived;
           const samePair = (p: Enrollment["pairs"][number]) =>
             p.delegator.toLowerCase() === delegator.toLowerCase() &&
-            (p.vault ?? "").toLowerCase() === (vault ?? "").toLowerCase() &&
+            p.vault.toLowerCase() === vault.toLowerCase() &&
             p.validatorId === body.validatorId;
           const enrollment = readEnrollment();
           const exists = enrollment.pairs.some(samePair);
           if (req.method === "POST" && !exists) {
-            enrollment.pairs.push({ delegator, ...(vault ? { vault } : {}), validatorId: body.validatorId! });
+            enrollment.pairs.push({ delegator, vault, validatorId: body.validatorId! });
             writeEnrollment(enrollment);
           }
           if (req.method === "DELETE" && exists) {

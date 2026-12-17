@@ -1,6 +1,6 @@
-// keeper/keeper.ts — the AutoCompound keeper (docs/autocompound-spec.md §4).
+// keeper/keeper.ts — the AutoCompoundVault keeper (docs/autocompound-spec.md §4).
 // Permissionless: reads the enrollment set, applies the policy gates
-// (keeper/policy.ts), submits compoundFor() for qualifying (delegator, validator)
+// (keeper/policy.ts), submits compoundFor() for qualifying (vault, validator)
 // pairs, records AutoCompoundExecuted events, and persists a resumable state.
 //
 //   bun run keeper
@@ -17,21 +17,19 @@
 //   KEEPER_RESERVE_MON      never spend the keeper below this balance (default 1)
 //   KEEPER_MARGIN_BLOCKS    don't submit closer than this to the boundary (default 5)
 //   KEEPER_COMPOUND_GAS     gas limit for compoundFor (default 600_000; measured
-//                           558,974 on solonet: precompile compound 289,325 fixed
-//                           + wrapper overhead)
+//                           559,047 on solonet: precompile compound + vault wrapper)
 //   KEEPER_EPOCH_LENGTH     override the per-chain epoch length (defaults below)
 //   KEEPER_EPOCH_DELAY      override the per-chain delay-window length
 //
 //   Restake interval: each pair's min-interval gate is driven by the user's
-//   on-chain restakeIntervalSeconds (AutoCompound v2, read through the
-//   delegation) × the measured block cadence. 0 = keeper default (one
-//   compound per epoch).
+//   on-chain restakeIntervalSeconds (read from the vault) × the measured block
+//   cadence. 0 = keeper default (one compound per epoch).
 //
-//   Enrollment JSON: { "pairs": [{ "delegator": "0x…", "validatorId": 1 }] }
-//   Vault pairs (spec §7 fallback): { "pairs": [{ "delegator": "0x…owner",
-//   "vault": "0x…", "validatorId": 1 }] } — the keeper calls compoundFor on the
-//   VAULT (the vault is the delegator), reads config from the vault, and keeps
-//   per-(vault, validator) state. Plain pairs keep the 7702 path unchanged.
+//   Enrollment JSON: { "pairs": [{ "delegator": "0x…owner", "vault": "0x…",
+//   "validatorId": 1 }] } — the keeper calls compoundFor on the VAULT (the
+//   vault is the staking delegator), reads config from the vault, and keeps
+//   per-(vault, validator) state. `delegator` is the owner EOA, used for
+//   display and the off-chain fee-claim log.
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -51,7 +49,7 @@ import {
   wait,
   type Provider,
 } from "../../common";
-import { autoCompoundAbi } from "../../common";
+import { autoCompoundVaultAbi } from "../../common";
 import { createProvider } from "../../common";
 import { loadAdminSigner } from "../signer.node";
 import { getRpc } from "../utils";
@@ -99,10 +97,10 @@ function measureCadence(
 }
 
 interface Enrollment {
-  /** delegator = the user's EOA (owner). vault = optional per-user vault
-   * (spec §7): when present, the vault is the call target and the staking
-   * delegator; when absent, the pair is a 7702-delegated EOA. */
-  pairs: { delegator: Address; vault?: Address; validatorId: number }[];
+  /** delegator = the user's EOA (owner; display + fee-claim only).
+   * vault = the per-user vault (the keeper's call target and the staking
+   * delegator). */
+  pairs: { delegator: Address; vault: Address; validatorId: number }[];
 }
 
 interface State {
@@ -157,47 +155,29 @@ async function readDelegator(provider: Provider, delegator: Address, validatorId
   }
 }
 
-/** Reads through the delegated code (plain CALL, like the precompile requires). */
-async function readThroughDelegation(
+/** Reads a config value from the vault (plain CALL). An undeployed vault has
+ * no code → the read returns nothing and the pair is gated as not-deployed. */
+async function readVaultConfig<T>(
   provider: Provider,
-  delegator: Address,
-  functionName: "autoCompoundEnabled" | "validatorExcluded",
+  vault: Address,
+  functionName: "autoCompoundEnabled" | "validatorExcluded" | "restakeIntervalSeconds",
   args: unknown[],
-): Promise<boolean> {
+  fallback: T,
+): Promise<T> {
   try {
     const { data } = await provider.client.call({
-      to: delegator,
-      data: encodeFunctionData({ abi: autoCompoundAbi, functionName, args } as never),
+      to: vault,
+      data: encodeFunctionData({ abi: autoCompoundVaultAbi, functionName, args } as never),
     });
-    if (!data) return false;
-    // single-output decodeFunctionResult returns the BARE value, not an array
-    const value = decodeFunctionResult({
-      abi: autoCompoundAbi,
-      functionName,
-      data,
-    } as never) as boolean;
-    return value;
-  } catch {
-    return false; // no code / wrong implementation → not enrolled
-  }
-}
-
-/** Reads the user's restake interval (seconds) through the delegated code. */
-async function readRestakeInterval(provider: Provider, delegator: Address): Promise<bigint> {
-  try {
-    const { data } = await provider.client.call({
-      to: delegator,
-      data: encodeFunctionData({ abi: autoCompoundAbi, functionName: "restakeIntervalSeconds", args: [] }),
-    });
-    if (!data) return 0n;
+    if (!data) return fallback;
     // single-output decodeFunctionResult returns the BARE value, not an array
     return decodeFunctionResult({
-      abi: autoCompoundAbi,
-      functionName: "restakeIntervalSeconds",
+      abi: autoCompoundVaultAbi,
+      functionName,
       data,
-    }) as bigint;
+    } as never) as T;
   } catch {
-    return 0n; // no code / v1 implementation → keeper default
+    return fallback;
   }
 }
 
@@ -268,7 +248,7 @@ async function main() {
   };
   const state = loadState();
 
-  l(`\n═══ AutoCompound keeper ═══`);
+  l(`\n═══ AutoCompoundVault keeper ═══`);
   l(`chain id ${chainId} · epoch ${epochLength} blocks (delay ${epochDelay}) · margin ${MARGIN_BLOCKS} blocks`);
   l(`enrollment: live reload from ${ENROLLMENT_PATH}`);
   l(`keeper: ${keeper.address} · reserve ${formatEther(RESERVE)} MON · interval ${INTERVAL_MS / 1000}s\n`);
@@ -306,28 +286,30 @@ async function main() {
 
     for (const { delegator, vault, validatorId: rawId } of enrollment.pairs) {
       const validatorId = BigInt(rawId);
-      // vault pair → call + read the VAULT (the vault is the staking delegator);
-      // plain pair → 7702-delegated EOA (unchanged behavior)
-      const target = vault ?? delegator;
-      const key = pairKey(target, validatorId);
+      const key = pairKey(vault, validatorId);
       if (inFlight.has(key)) continue; // gate 4
 
-      const code = (await provider.client.getCode({ address: target })) ?? "0x";
-      const d = await readDelegator(provider, target, validatorId);
-      const intervalSeconds = await readRestakeInterval(provider, target);
+      const code = (await provider.client.getCode({ address: vault })) ?? "0x";
+      const d = await readDelegator(provider, vault, validatorId);
+      const intervalSeconds = await readVaultConfig(provider, vault, "restakeIntervalSeconds", [], 0n);
       const minIntervalBlocks =
         intervalSeconds > 0n
           ? BigInt(Math.max(2, Math.ceil(Number(intervalSeconds) * cadence.bps)))
           : 0n; // 0 = keeper default (one compound per epoch)
+      // The state file persists across chain resets: a lastCompoundBlock
+      // beyond the current head is from a PREVIOUS chain run. Treating it
+      // as 0 lets the pair compound on the fresh chain immediately instead
+      // of being interval-gated until the chain outgrows the stale marker.
+      const stored = BigInt(state.lastCompoundBlock[key] ?? 0);
       const pair: PairState = {
-        delegator: target,
+        delegator: vault,
         validatorId,
-        delegated: code !== "0x",
-        autoCompoundEnabled: await readThroughDelegation(provider, target, "autoCompoundEnabled", []),
-        validatorExcluded: await readThroughDelegation(provider, target, "validatorExcluded", [validatorId]),
+        vaultDeployed: code !== "0x",
+        autoCompoundEnabled: await readVaultConfig(provider, vault, "autoCompoundEnabled", [], false),
+        validatorExcluded: await readVaultConfig(provider, vault, "validatorExcluded", [validatorId], false),
         activeStake: d?.stake ?? 0n,
         unclaimedRewards: d?.unclaimed ?? 0n,
-        lastCompoundBlock: BigInt(state.lastCompoundBlock[key] ?? 0),
+        lastCompoundBlock: stored > block ? 0n : stored,
         minIntervalBlocks,
         inFlight: false,
       };
@@ -345,7 +327,7 @@ async function main() {
         continue;
       }
 
-      // gate passed → submit compoundFor
+      // gate passed → submit compoundFor on the vault
       inFlight.add(key);
       l(`▶ compound ${key.slice(0, 12)}… (unclaimed ${formatEther(pair.unclaimedRewards)} MON, gasCost ~${formatEther(gasCost)} MON)`);
       try {
@@ -354,21 +336,21 @@ async function main() {
         const receipt = await handleTx(
           provider,
           {
-            to: target,
+            to: vault,
             data: encodeFunctionData({
-              abi: autoCompoundAbi,
+              abi: autoCompoundVaultAbi,
               functionName: "compoundFor",
               args: [validatorId],
             }),
           },
           { executor: keeper },
-          { abi: autoCompoundAbi },
+          { abi: autoCompoundVaultAbi },
         );
 
         let eventSeen = false;
         for (const log of receipt.logs) {
           try {
-            const ev = decodeEventLog({ abi: autoCompoundAbi, ...log });
+            const ev = decodeEventLog({ abi: autoCompoundVaultAbi, ...log });
             if (ev.eventName === "AutoCompoundExecuted") eventSeen = true;
           } catch {
             /* not ours */
@@ -389,7 +371,7 @@ async function main() {
         compounds += 1;
         l(`✓ compounded ${key.slice(0, 12)}… block #${receipt.blockNumber} · gas ${receipt.gasUsed}`);
         l(`  FEE-CLAIM (V1, off-chain): validator ${validatorId} owes keeper for` +
-          ` delegator ${delegator} (${vault ? `vault ${vault}` : "7702 EOA"}) · epoch ${epoch} · ` +
+          ` delegator ${delegator} (vault ${vault}) · epoch ${epoch} · ` +
           `gas ${receipt.gasUsed} × ${formatEther(fees.maxFeePerGas)} MON`);
       } catch (error) {
         l(`  compound failed (skip this round): ${(error as Error).message.split("\n")[0]}`);

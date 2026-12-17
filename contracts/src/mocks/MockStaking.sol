@@ -2,14 +2,14 @@
 pragma solidity 0.8.30;
 
 /// @title MockStaking — a faithful-enough mock of the Monad staking precompile (0x…1000)
-/// @notice Used by AutoCompound unit tests. Reproduces the two precompile behaviors the
+/// @notice Used by AutoCompoundVault unit tests. Reproduces the two precompile behaviors the
 /// design depends on:
 ///   1. Getters reject STATICCALL (they perform a no-op TSTORE, which reverts in static
-///      context per EIP-1153) — so tests prove AutoCompound calls them via plain CALL.
+///      context per EIP-1153) — so tests prove AutoCompoundVault calls them via plain CALL.
 ///   2. `compound()` resolves the delegator by `msg.sender` — so tests prove the compound
-///      executes in the user EOA's context, not the keeper's.
+///      executes in the vault's context, not the keeper's.
 /// In tests this is `vm.etch`ed at the real precompile address, keeping
-/// `AutoCompound.STAKING_PRECOMPILE` hardcoded as in production.
+/// `AutoCompoundVault.STAKING_PRECOMPILE` hardcoded as in production.
 contract MockStaking {
     error UnknownValidator();
 
