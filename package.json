@@ -21,6 +21,7 @@
     "timing-matrix": "bun run scripts/backend/keeper/timing-matrix.ts",
     "gas-measure": "bun run scripts/backend/gas-measure.ts",
     "vault-address": "bun run scripts/backend/vault-address.ts",
+    "find-validator": "bun run scripts/backend/find-validator.ts",
     "vault-demo": "bun run scripts/backend/vault-demo.ts",
     "localnet": "bash scripts/localnet.sh"
   },
