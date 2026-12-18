@@ -32,22 +32,3 @@ export abstract class TxHelpers {
     return handleTx(this.provider, call, settings, { sender: this.sender, abi });
   }
 }
-
-/** Base for contract helpers. */
-export abstract class ContractHelpers<TAbi extends Abi> extends TxHelpers {
-  constructor(
-    provider: Provider,
-    readonly address: Address,
-    readonly abi: TAbi
-  ) {
-    super(provider);
-  }
-
-  protected sendCall<const S extends TxSettings = {}>(
-    data: Call["data"],
-    settings?: S,
-    value?: bigint
-  ): Promise<TxResultOf<S>> {
-    return this.send({ to: this.address, data, value }, settings, this.abi);
-  }
-}

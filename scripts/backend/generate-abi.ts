@@ -7,22 +7,15 @@ import path from "node:path";
 interface Target {
   /** out/<file>/<contract>.json */
   artifact: string;
-  /** export name prefix, e.g. "oracle" → oracleAbi, oracleBytecode */
+  /** export name prefix, e.g. "autoCompound" → autoCompoundAbi, autoCompoundBytecode */
   name: string;
   withBytecode: boolean;
 }
 
 const TARGETS: Target[] = [
-  { artifact: "Oracle.sol/Oracle.json", name: "oracle", withBytecode: true },
-  {
-    artifact: "ERC1967Proxy.sol/ERC1967Proxy.json",
-    name: "erc1967Proxy",
-    withBytecode: true,
-  },
-  { artifact: "Minter.sol/Minter.json", name: "minter", withBytecode: true },
-  { artifact: "IdoToken.sol/IdoToken.json", name: "idoToken", withBytecode: true },
-  { artifact: "AutoCompound.sol/AutoCompound.json", name: "autoCompound", withBytecode: true },
-  // test-only contracts, deployed by the anvil test setup
+  // the per-user vault (the delegator; see scripts/backend/vault-address.ts)
+  { artifact: "AutoCompoundVault.sol/AutoCompoundVault.json", name: "autoCompoundVault", withBytecode: true },
+  // mocks: deployed through CREATE2 at deterministic local addresses (config/tokens.ts)
   { artifact: "MockERC20.sol/MockERC20.json", name: "mockErc20", withBytecode: true },
   { artifact: "MockWETH.sol/MockWETH.json", name: "mockWeth", withBytecode: true },
 ];

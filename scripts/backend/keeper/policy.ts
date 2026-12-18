@@ -17,14 +17,19 @@ export interface EpochInfo {
 export interface PairState {
   delegator: Address;
   validatorId: bigint;
-  /** EOA carries delegated code (getCode non-empty) */
-  delegated: boolean;
+  /** The vault is deployed (getCode non-empty). An undeployed vault is skipped:
+   * a call to a codeless address succeeds without executing anything. */
+  vaultDeployed: boolean;
   autoCompoundEnabled: boolean;
   validatorExcluded: boolean;
   activeStake: bigint;
   unclaimedRewards: bigint;
   /** 0n = never compounded */
   lastCompoundBlock: bigint;
+  /** min blocks between compounds, derived from the user's on-chain
+   * restakeIntervalSeconds × measured block cadence. 0 = default (one
+   * compound per epoch). */
+  minIntervalBlocks: bigint;
   inFlight: boolean;
 }
 
@@ -44,11 +49,12 @@ export type GateReason =
   | "warm-up"
   | "delay-window"
   | "too-close-to-boundary"
-  | "not-delegated"
+  | "not-deployed"
   | "disabled"
   | "excluded"
   | "no-active-stake"
   | "already-compounded-this-epoch"
+  | "below-interval"
   | "in-flight"
   | "below-economics-threshold"
   | "insufficient-keeper-balance";
@@ -81,7 +87,7 @@ export const DEFAULT_POLICY: PolicyConfig = {
  *   4. in-flight gate      (pending tx for the pair)
  *   5. min-interval gate   (one compound per epoch)
  *   6. funding gate        (V1: off-chain — enrollment set, applied by the caller)
- * Plus the on-chain safety gates (delegated / enabled / excluded / active stake).
+ * Plus the on-chain safety gates (vault deployed / enabled / excluded / active stake).
  */
 export function decide(
   pair: PairState,
@@ -92,7 +98,7 @@ export function decide(
   const skip = (reason: GateReason): GateDecision => ({ action: "skip", reason });
 
   // on-chain state gates first — cheapest and most important
-  if (!pair.delegated) return skip("not-delegated");
+  if (!pair.vaultDeployed) return skip("not-deployed");
   if (!pair.autoCompoundEnabled) return skip("disabled");
   if (pair.validatorExcluded) return skip("excluded");
   if (pair.activeStake === 0n) return skip("no-active-stake");
@@ -108,12 +114,19 @@ export function decide(
     return skip("too-close-to-boundary");
   }
 
-  // min-interval (spec §4.1 gate 5): one compound per epoch per pair
-  if (
-    pair.lastCompoundBlock !== 0n &&
-    pair.lastCompoundBlock >= epoch.epochStartBlock + BigInt(epoch.delayLength)
-  ) {
-    return skip("already-compounded-this-epoch");
+  // min-interval (spec §4.1 gate 5): one compound per epoch per pair by
+  // default; a user-set restake interval (on-chain restakeIntervalSeconds,
+  // converted to blocks by the caller) replaces the per-epoch rule — a
+  // sub-epoch interval compounds multiple times per epoch, a long one skips
+  // epochs. The economics gate still bounds waste either way.
+  if (pair.lastCompoundBlock !== 0n) {
+    if (pair.minIntervalBlocks > 0n) {
+      if (epoch.block - pair.lastCompoundBlock < pair.minIntervalBlocks) {
+        return skip("below-interval");
+      }
+    } else if (pair.lastCompoundBlock >= epoch.epochStartBlock + BigInt(epoch.delayLength)) {
+      return skip("already-compounded-this-epoch");
+    }
   }
 
   // economics (spec §4.1 gate 2): rewards < max(10×gasCost, dust) → skip

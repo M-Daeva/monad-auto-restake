@@ -4,8 +4,8 @@ import { privateKeyToAccount } from "viem/accounts";
 /**
  * The only signer abstraction the rest of the code knows about: a viem LocalAccount
  * (address + signTransaction + signMessage + signTypedData).
- * - dev / CI:   privateKeyToAccount, keystore files
- * - production: the Vault signing-guard account (backend/vault.node.ts)
+ * - dev / testnet: privateKeyToAccount, encrypted keystore files
+ * - production: external signers — Safe multisig / hardware wallet (`forge script --ledger`)
  * - frontend:   browser wallets can't sign raw txs (no eth_signTransaction) — build a
  *               ResultType.Request / EncodedUnsigned on the backend and let the wallet send it.
  */

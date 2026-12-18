@@ -28,7 +28,6 @@ describe("Signer sources", () => {
       privateKeyToAccount(pk as `0x${string}`).address
     );
     expect(await loadSignerFromEnv("ADMIN", env)).toBeUndefined();
-    await expect(loadSignerFromEnv("WORKER", { WORKER_SOURCE: "vault" })).rejects.toThrow(/not set/);
     await expect(loadSignerFromEnv("WORKER", { WORKER_SOURCE: "kms" })).rejects.toThrow(/must be one of/);
   });
 

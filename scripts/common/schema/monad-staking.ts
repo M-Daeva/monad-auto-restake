@@ -10,6 +10,11 @@ import type { Address } from "viem";
 export const STAKING_PRECOMPILE: Address =
   "0x0000000000000000000000000000000000001000";
 
+// getDelegations/getExecutionValidatorSet signatures verified live on solonet
+// (v0.17.0, 2026-12-16). NB: a newer upstream snapshot renames the former to
+// getValidatorsForDelegator — re-verify both names against the testnet build
+// during staging before relying on them there.
+
 /**
  * Getters are declared `nonpayable` (not `view`) on purpose: the precompile
  * rejects STATICCALL/DELEGATECALL/CALLCODE. JSON-RPC eth_call is a plain CALL,
@@ -105,6 +110,31 @@ export const monadStakingAbi = [
   },
   {
     type: "function",
+    name: "getDelegations",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "delegator", type: "address" },
+      { name: "startValId", type: "uint64" },
+    ],
+    outputs: [
+      { name: "done", type: "bool" },
+      { name: "nextValId", type: "uint64" },
+      { name: "valIds", type: "uint64[]" },
+    ],
+  },
+  {
+    type: "function",
+    name: "getExecutionValidatorSet",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "startIndex", type: "uint32" }],
+    outputs: [
+      { name: "done", type: "bool" },
+      { name: "nextIndex", type: "uint32" },
+      { name: "valIds", type: "uint64[]" },
+    ],
+  },
+  {
+    type: "function",
     name: "getValidator",
     stateMutability: "nonpayable",
     inputs: [{ name: "validatorId", type: "uint64" }],
@@ -126,15 +156,18 @@ export const monadStakingAbi = [
 ] as const;
 
 /**
- * Fixed gas costs (docs/autocompound-spec.md §1.1 for delegate/compound/claimRewards).
- * Used as fallback when eth_estimateGas is unavailable for the precompile.
- * undelegate/withdraw are not in the spec — generous safe upper bounds.
- * (Monad charges the gas LIMIT, not gas used, so keep these honest.)
+ * Fixed gas costs — fallback when eth_estimateGas is unavailable for the precompile.
+ * Based on the solonet-measured CHARGED limits (2026-12-16, `bun run gas-measure`,
+ * deterministic): delegate 306,870 · compound 337,724 · claimRewards 192,585 ·
+ * undelegate 184,678 · withdraw 97,769 — plus headroom for state variance.
+ * Monad charges the gas LIMIT, not gas used: overshooting costs a little,
+ * undershooting reverts AND still bills the limit, so always round up.
+ * (docs/autocompound-spec.md §1.1; re-check against testnet during staging.)
  */
 export const STAKING_GAS = {
-  delegate: 260_850n,
-  compound: 289_325n,
-  claimRewards: 155_375n,
-  undelegate: 500_000n,
-  withdraw: 500_000n,
+  delegate: 350_000n,
+  compound: 400_000n,
+  claimRewards: 250_000n,
+  undelegate: 250_000n,
+  withdraw: 150_000n,
 } as const;

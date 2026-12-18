@@ -1,0 +1,12 @@
+# deploy/Caddyfile — TLS termination for the VPS demo (docs/deployment.md).
+# The backend serves /rpc and the static UI itself, so one reverse proxy
+# covers the whole origin. Only :443 faces the internet.
+#
+#   caddy run --config deploy/Caddyfile
+#   # or copy into /etc/caddy/Caddyfile and: systemctl reload caddy
+#
+api.example.com {
+    # must match the server's SERVER_PORT from .env (code default 8787;
+    # local dev here runs 8790)
+    reverse_proxy 127.0.0.1:8787
+}

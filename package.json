@@ -1,7 +1,7 @@
 {
   "name": "evm-boilerplate",
   "version": "1.0.0",
-  "description": "Foundry + viem boilerplate: UUPS oracle, Monad-first multichain client, self-hosted Vault signing guard",
+  "description": "Monad auto-restake: per-user AutoCompoundVault + keeper, viem client/tx pipeline",
   "type": "module",
   "private": true,
   "volta": {
@@ -10,26 +10,30 @@
   "scripts": {
     "build": "forge build && bun run codegen",
     "codegen": "bun run scripts/backend/generate-abi.ts",
-    "validate-upgrades": "forge clean && forge build && openzeppelin-upgrades-core validate out/build-info",
     "test-forge": "forge test",
     "test-vitest": "vitest run",
-    "test-guard": "./scripts/tests/guard/run.sh",
     "test-all": "bun run test-forge && bun run test-vitest",
     "typecheck": "tsc --noEmit",
     "app": "bun run scripts/backend/core.ts",
-    "guard-example": "bun run scripts/backend/guard-example.ts",
-    "check-tokens": "bun run scripts/backend/check-tokens.ts",
-    "guard": "node vault/signing-guard/src/server.ts",
     "staking-demo": "bun run scripts/backend/staking-demo.ts",
-    "autocompound-demo": "bun run scripts/backend/autocompound-demo.ts",
-    "7702-probe": "bun run scripts/backend/7702-probe.ts",
     "keeper": "bun run scripts/backend/keeper/keeper.ts",
+    "server": "bun run scripts/backend/server.ts",
+    "server-elysia": "bun run scripts/backend/server-elysia.ts",
+    "timing-matrix": "bun run scripts/backend/keeper/timing-matrix.ts",
+    "gas-measure": "bun run scripts/backend/gas-measure.ts",
+    "vault-address": "bun run scripts/backend/vault-address.ts",
+    "find-validator": "bun run scripts/backend/find-validator.ts",
+    "vault-demo": "bun run scripts/backend/vault-demo.ts",
     "localnet": "bash scripts/localnet.sh"
   },
   "dependencies": {
+    "@elysiajs/cors": "^1.3.3",
+    "@elysiajs/swagger": "^1.3.0",
     "@openzeppelin/contracts": "5.6.1",
-    "@openzeppelin/contracts-upgradeable": "5.6.1",
     "dotenv": "^17.2.3",
+    "elysia": "^1.3.1",
+    "elysia-helmet": "^3.0.0",
+    "elysia-rate-limit": "^4.3.0",
     "mathjs": "^15.2.0",
     "viem": "^2.58.6"
   },
@@ -37,7 +41,6 @@
     "@types/bun": "^1.4.4",
     "@types/node": "^24.10.1",
     "typescript": "^5.9.3",
-    "vitest": "^5.1.1",
-    "@openzeppelin/upgrades-core": "^1.48.0"
+    "vitest": "^5.1.1"
   }
 }

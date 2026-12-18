@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { decide, type EpochInfo, type Economics, type PairState } from "../backend/keeper/policy";
 
 const DELEGATOR = "0x1111111111111111111111111111111111111111";
+const VAULT = "0x2222222222222222222222222222222222222222";
 
 const epoch = (over: Partial<EpochInfo> = {}): EpochInfo => ({
   epoch: 128n,
@@ -18,12 +19,13 @@ const epoch = (over: Partial<EpochInfo> = {}): EpochInfo => ({
 const pair = (over: Partial<PairState> = {}): PairState => ({
   delegator: DELEGATOR,
   validatorId: 1n,
-  delegated: true,
+  vaultDeployed: true,
   autoCompoundEnabled: true,
   validatorExcluded: false,
   activeStake: 1_000n,
   unclaimedRewards: 100n,
   lastCompoundBlock: 0n,
+  minIntervalBlocks: 0n,
   inFlight: false,
   ...over,
 });
@@ -42,8 +44,15 @@ describe("keeper policy gates", () => {
     expect(d).toEqual({ action: "compound", reason: "ok" });
   });
 
-  it("skips pairs whose EOA is not delegated (code empty)", () => {
-    expect(decide(pair({ delegated: false }), epoch(), economics()).reason).toBe("not-delegated");
+  it("compounds a healthy vault pair (spec §3)", () => {
+    // the keeper targets the deployed vault: it carries code and its
+    // config/stake reads resolve against the vault address
+    const d = decide(pair({ delegator: VAULT }), epoch(), economics());
+    expect(d).toEqual({ action: "compound", reason: "ok" });
+  });
+
+  it("skips pairs whose vault is not deployed (code empty)", () => {
+    expect(decide(pair({ vaultDeployed: false }), epoch(), economics()).reason).toBe("not-deployed");
   });
 
   it("skips when auto-compound is disabled", () => {
@@ -94,6 +103,47 @@ describe("keeper policy gates", () => {
     expect(decide(pair({ inFlight: true }), epoch(), economics()).reason).toBe("in-flight");
   });
 
+  it("a user-set restake interval replaces the per-epoch rule", () => {
+    // interval 40 blocks: compounded 30 blocks ago → skip, even in a NEW epoch
+    // (the per-epoch gate would have allowed it)
+    expect(
+      decide(
+        pair({ lastCompoundBlock: 12_700n, minIntervalBlocks: 40n }),
+        epoch({ block: 12_730n, epochStartBlock: 12_700n }),
+        economics(),
+      ).reason,
+    ).toBe("below-interval");
+    // …but 40+ blocks ago → ok, within the same epoch
+    expect(
+      decide(pair({ lastCompoundBlock: 12_700n, minIntervalBlocks: 40n }), epoch(), economics())
+        .reason,
+    ).toBe("ok");
+  });
+
+  it("a long interval skips across epoch boundaries (sub-epoch intervals allowed)", () => {
+    // interval 200 blocks, compounded last epoch → still below interval
+    expect(
+      decide(
+        pair({ lastCompoundBlock: 12_500n, minIntervalBlocks: 200n }),
+        epoch({ block: 12_600n }),
+        economics(),
+      ).reason,
+    ).toBe("below-interval");
+    expect(
+      decide(
+        pair({ lastCompoundBlock: 12_500n, minIntervalBlocks: 200n }),
+        epoch({ block: 12_700n }),
+        economics(),
+      ).reason,
+    ).toBe("ok");
+  });
+
+  it("a fresh pair with an interval never blocks the first compound", () => {
+    expect(
+      decide(pair({ minIntervalBlocks: 40n }), epoch(), economics()).reason,
+    ).toBe("ok");
+  });
+
   it("economics gate: rewards must cover 10× gas cost", () => {
     // gasCost 10, multiplier 10 → threshold 100; rewards 99 < 100 → skip
     expect(decide(pair({ unclaimedRewards: 99n }), epoch(), economics()).reason).toBe(
@@ -120,12 +170,12 @@ describe("keeper policy gates", () => {
   });
 
   it("gate order: state gates precede timing gates (cheapest first)", () => {
-    // undelegated pair inside the delay window → not-delegated, not delay-window
+    // undeployed vault pair inside the delay window → not-deployed, not delay-window
     const d = decide(
-      pair({ delegated: false }),
+      pair({ vaultDeployed: false }),
       epoch({ inDelay: true }),
       economics({ keeperBalance: 0n }),
     );
-    expect(d.reason).toBe("not-delegated");
+    expect(d.reason).toBe("not-deployed");
   });
 });
