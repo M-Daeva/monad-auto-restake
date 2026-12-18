@@ -18,6 +18,12 @@
 //                                "validatorId": 1 } — add a vault pair
 //   DELETE /enrollment           { "delegator": "0x…", "vault": "0x…",
 //                                "validatorId": 1 } — remove
+//   POST   /rpc                  JSON-RPC proxy to the chain (VPS deployments):
+//                                point VITE_MONAD_LOCALNET_RPC here — a browser
+//                                can't reach http://vps-ip:48080 from an https
+//                                page (mixed content) and 48080 sends no CORS
+//                                headers; this server-side hop has neither
+//                                problem (docs/deployment.md)
 //
 // The enrollment file is shared with the keeper (KEEPER_ENROLLMENT, default
 // scripts/backend/keeper-enrollment.json); the keeper re-reads it every loop.
@@ -27,6 +33,8 @@
 //   SERVER_PORT           default 8787
 //   SERVER_STATIC_DIR     optional: serve a built UI from this directory
 //   SERVER_CORS_ORIGIN    optional: restrict CORS to one origin (default *)
+//   SERVER_RPC_PROXY_URL  optional: upstream JSON-RPC for /rpc (default: the
+//                                network's RPC)
 //   FAUCET_ENABLED        default: true on MonadLocalnet, false elsewhere
 //   FAUCET_AMOUNT_MON     drip per request (default 30)
 //   FAUCET_COOLDOWN_SEC   per-address cooldown (default 60)
@@ -141,7 +149,9 @@ async function readBody(req: Request): Promise<unknown> {
 
 async function main() {
   const signer = await loadAdminSigner();
-  const provider = createProvider(NETWORK, getRpc(NETWORK), signer);
+  const rpcUrl = getRpc(NETWORK);
+  const proxyRpcUrl = process.env.SERVER_RPC_PROXY_URL?.trim() || rpcUrl;
+  const provider = createProvider(NETWORK, rpcUrl, signer);
   const { client } = provider;
   const withTxLock = makeMutex();
 
@@ -153,7 +163,7 @@ async function main() {
   const faucetCooldown = new Map<Address, number>();
 
   console.log(`\n═══ monad-auto-restake server ═══`);
-  console.log(`network ${NETWORK} · chain id ${chainId} · rpc ${getRpc(NETWORK)}`);
+  console.log(`network ${NETWORK} · chain id ${chainId} · rpc ${rpcUrl}`);
   console.log(`signer/keeper ${signer.address} · port ${PORT}`);
   console.log(`faucet ${FAUCET_ENABLED ? `enabled: ${FAUCET_AMOUNT_MON} MON / ${FAUCET_COOLDOWN_SEC}s per address` : "disabled"}`);
   console.log(`enrollment ${ENROLLMENT_PATH}`);
@@ -292,6 +302,30 @@ async function main() {
             writeEnrollment(enrollment);
           }
           return json(200, { pairs: enrollment.pairs }, cors);
+        }
+
+        // ── /rpc: JSON-RPC proxy (VPS deployments, docs/deployment.md) ─────
+        if (req.method === "POST" && url.pathname === "/rpc") {
+          const body = await req.text();
+          try {
+            JSON.parse(body);
+          } catch {
+            return json(400, { error: "invalid JSON-RPC body" }, cors);
+          }
+          const upstream = await fetch(proxyRpcUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body,
+          });
+          return new Response(await upstream.text(), {
+            status: upstream.status,
+            headers: {
+              "content-type": "application/json",
+              "access-control-allow-origin": cors,
+              "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+              "access-control-allow-headers": "content-type",
+            },
+          });
         }
 
         // ── static UI (optional, for VPS deployments) ──────────────────────
