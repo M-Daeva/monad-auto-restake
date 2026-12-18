@@ -2,14 +2,14 @@
 pragma solidity 0.8.30;
 
 /// @title MockStaking — a faithful-enough mock of the Monad staking precompile (0x…1000)
-/// @notice Used by AutoCompound unit tests. Reproduces the two precompile behaviors the
+/// @notice Used by AutoCompoundVault unit tests. Reproduces the two precompile behaviors the
 /// design depends on:
 ///   1. Getters reject STATICCALL (they perform a no-op TSTORE, which reverts in static
-///      context per EIP-1153) — so tests prove AutoCompound calls them via plain CALL.
+///      context per EIP-1153) — so tests prove AutoCompoundVault calls them via plain CALL.
 ///   2. `compound()` resolves the delegator by `msg.sender` — so tests prove the compound
-///      executes in the user EOA's context, not the keeper's.
+///      executes in the vault's context, not the keeper's.
 /// In tests this is `vm.etch`ed at the real precompile address, keeping
-/// `AutoCompound.STAKING_PRECOMPILE` hardcoded as in production.
+/// `AutoCompoundVault.STAKING_PRECOMPILE` hardcoded as in production.
 contract MockStaking {
     error UnknownValidator();
 
@@ -31,6 +31,22 @@ contract MockStaking {
     uint64 public lastCompoundValidatorId;
     bool public compoundReverts;
     bool public compoundReturnsFalse;
+
+    address public lastDelegateSender;
+    uint64 public lastDelegateValidatorId;
+    uint256 public lastDelegateValue;
+    bool public delegateReturnsFalse;
+
+    address public lastUndelegateSender;
+    uint64 public lastUndelegateValidatorId;
+    uint256 public lastUndelegateAmount;
+    uint8 public lastUndelegateWithdrawId;
+    bool public undelegateReturnsFalse;
+
+    address public lastWithdrawSender;
+    uint64 public lastWithdrawValidatorId;
+    uint8 public lastWithdrawWithdrawId;
+    bool public withdrawReturnsFalse;
 
     uint64 public currentEpoch;
     bool public inDelayPeriod;
@@ -70,6 +86,18 @@ contract MockStaking {
         compoundReturnsFalse = returnsFalse_;
     }
 
+    function setDelegateBehavior(bool returnsFalse_) external {
+        delegateReturnsFalse = returnsFalse_;
+    }
+
+    function setUndelegateBehavior(bool returnsFalse_) external {
+        undelegateReturnsFalse = returnsFalse_;
+    }
+
+    function setWithdrawBehavior(bool returnsFalse_) external {
+        withdrawReturnsFalse = returnsFalse_;
+    }
+
     // ── precompile surface ─────────────────────────────────────────────────────
 
     function compound(uint64 validatorId) external returns (bool success) {
@@ -89,7 +117,33 @@ contract MockStaking {
         return true;
     }
 
-    function delegate(uint64) external payable returns (bool success) {
+    function delegate(uint64 validatorId) external payable returns (bool success) {
+        lastDelegateSender = msg.sender;
+        lastDelegateValidatorId = validatorId;
+        lastDelegateValue = msg.value;
+        if (delegateReturnsFalse) return false;
+        Delegator storage d = delegators[validatorId][msg.sender];
+        d.stake += msg.value;
+        return true;
+    }
+
+    function undelegate(uint64 validatorId, uint256 amount, uint8 withdrawId)
+        external
+        returns (bool success)
+    {
+        lastUndelegateSender = msg.sender;
+        lastUndelegateValidatorId = validatorId;
+        lastUndelegateAmount = amount;
+        lastUndelegateWithdrawId = withdrawId;
+        if (undelegateReturnsFalse) return false;
+        return true;
+    }
+
+    function withdraw(uint64 validatorId, uint8 withdrawId) external returns (bool success) {
+        lastWithdrawSender = msg.sender;
+        lastWithdrawValidatorId = validatorId;
+        lastWithdrawWithdrawId = withdrawId;
+        if (withdrawReturnsFalse) return false;
         return true;
     }
 

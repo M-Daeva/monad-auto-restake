@@ -1,6 +1,6 @@
 # Auto-Restake for Monad
 
-## Non-Custodial Auto-Compounding of Native Staking Rewards via EIP-7702
+## Non-Custodial Auto-Compounding of Native Staking Rewards via Per-User Vaults
 
 *December 2026*
 
@@ -10,7 +10,7 @@
 
 Monad's native staking system deliberately does not auto-compound rewards. Every epoch (~4h12m), delegators must manually call `compound()` on the staking precompile — or their rewards sit idle, earning nothing, and their effective yield decays. Every existing solution to this problem is structurally flawed: manual one-click UIs still require per-epoch action, liquid staking tokens (LSTs) exchange direct delegation for token risk (and hold only ~2% of stake), custodial vaults and exchange products sacrifice self-custody and validator choice, and the only non-custodial automation that exists is an unfinished, self-hosted, key-holding DIY script.
 
-This paper proposes **Auto-Restake for Monad**: a hosted, non-custodial, validator-agnostic auto-compounding service built on **EIP-7702 account delegation**, which is live on Monad mainnet. Users delegate a minimal, auditable compounding module to their own address; a keeper network submits compounding transactions on their behalf with gas sponsored by validators. The design mirrors the proven REStake model from the Cosmos ecosystem, adapted to Monad's EVM architecture. It keeps delegators in direct, native staking — no derivative token, no custody, no pooling — and gives validators a delegator acquisition and retention tool that doubles as an ecosystem contribution under Monad's Validator Delegation Program (VDP).
+This paper proposes **Auto-Restake for Monad**: a hosted, non-custodial, validator-agnostic auto-compounding service built on **per-user vault contracts**. Each user gets a dedicated, auditable vault that is itself the staking delegator; a keeper network submits compounding transactions on the vault's behalf with gas sponsored by validators. Every user action is a plain wallet transaction — any wallet works. The design mirrors the proven REStake model from the Cosmos ecosystem, adapted to Monad's EVM architecture. It keeps delegators in direct, native staking — no derivative token, no custody, no pooling — and gives validators a delegator acquisition and retention tool that doubles as an ecosystem contribution under Monad's Validator Delegation Program (VDP).
 
 ---
 
@@ -36,7 +36,7 @@ Two design properties create the problem this paper addresses:
 
    The optimal strategy is "compound just before the boundary block" — a schedule no ordinary user can be expected to track. Casual users who compound "whenever" systematically lose an extra epoch of yield on every compounding event.
 
-Critically, the precompile resolves the compounded account **by `msg.sender`** ([source](https://github.com/category-labs/monad/blob/7dc5df89224171b3e6b68bfae9dbdc01ca6ef85a/category/execution/monad/staking/staking_contract.cpp)): a third-party relayer *cannot* compound for someone else through the precompile directly. Any automation must move the user's account into the loop.
+Critically, the precompile resolves the compounded account **by `msg.sender`** ([source](https://github.com/category-labs/monad/blob/7dc5df89224171b3e6b68bfae9dbdc01ca6ef85a/category/execution/monad/staking/staking_contract.cpp)): a third-party relayer *cannot* compound for someone else through the precompile directly. Any automation must execute in the context of an account the user controls.
 
 ### 1.2 Quantifying the problem
 
@@ -89,25 +89,25 @@ A hosted, non-custodial, validator-agnostic auto-compounding service modeled on 
 
 ### 3.1 Design principles
 
-1. **Non-custodial.** The service never holds user keys, never takes custody of principal, and never intermediates the staking position. The delegation stays between the user's address and their chosen validator.
-2. **Direct native staking.** No derivative token, no pooling, no liquidity risk. Users keep their existing `delegate()` position untouched.
+1. **Non-custodial.** The service never holds user keys, never takes custody of principal, and never intermediates the staking position. The vault's staking actions are owner-only: only the user can unstake or withdraw.
+2. **Direct native staking.** No derivative token, no pooling, no liquidity risk. The vault's delegation is a first-class native delegation, visible to the staking protocol and its dashboards.
 3. **Validator choice preserved.** Users compound with the validator(s) they already delegate to.
 4. **Minimal trust.** The on-chain component is a tiny, auditable, purpose-built contract. Off-chain, the keeper is economically constrained and can be replaced.
 5. **Validator-funded.** Validator operators pay for the service (REStake model), not delegators.
 
 ### 3.2 Architecture
 
-**The key insight:** Monad has **EIP-7702 live on mainnet** ([docs](https://docs.monad.xyz/developer-essentials/eip-7702)). A user signs a one-time 7702 authorization delegating their EOA's *code* to a purpose-built **`AutoCompound` implementation contract** — while retaining full ownership of the account and its keys. The delegated code can be called by anyone, and when it calls the staking precompile, the precompile sees `msg.sender` = the user's EOA — satisfying the precompile's sender-scoping without any key sharing, custody, or meta-transaction support in the protocol.
+**The key insight:** the precompile resolves delegators **by `msg.sender`**, so automation must execute in the context of an account the user controls. The design gives each user a **dedicated vault contract** (`AutoCompoundVault`) that IS the delegator: the user stakes through the vault with plain wallet transactions, and when the keeper calls the vault's `compoundFor`, the vault calls the precompile from its own context — satisfying the precompile's sender-scoping without any key sharing, custody, or meta-transaction support in the protocol.
 
 **Components:**
 
-1. **`AutoCompound` (immutable, minimal, audited).** The 7702 delegation target. Its entire logic:
-   - Expose `compoundFor(address validatorId)` callable by any keeper.
+1. **`AutoCompoundVault` (per-user, immutable, minimal, audited).** Deployed deterministically per user (CREATE2; the address is derivable from the owner alone on every chain). Its entire logic:
+   - Expose `compoundFor(validatorId)` callable by any keeper.
    - Enforce a **whitelist**: only compound toward validators the user has explicitly enabled (by default: their current delegation set).
    - Call `IMonadStaking(0x…1000).compound(validatorId)`.
-   - **No value transfer, no arbitrary calls, no storage writes beyond the whitelist.** Revocable at any time by removing the 7702 delegation (two EIP-7702 authorizations set the code back to empty).
-2. **Keeper network (off-chain).** Open, permissionless, economic-minority trusted: keepers watch accrued rewards across registered delegators, apply a compounding policy (§3.3), and submit `compoundFor` transactions with gas sponsored by the validator (per validator's opt-in funding).
-3. **Registry / dashboard.** Public frontend listing enrolled validators, funded keepers, user opt-in flow (one 7702 signature), and per-user compounding history. Open-source, validator-branded.
+   - **Owner-only staking and config; value leaves only through owner-called `withdrawTo()`; no arbitrary calls, no delegatecall, no CREATE.**
+2. **Keeper network (off-chain).** Open, permissionless, economic-minority trusted: keepers watch accrued rewards across registered vaults, apply a compounding policy (§3.3), and submit `compoundFor` transactions with gas sponsored by the validator (per validator's opt-in funding).
+3. **Registry / dashboard.** Public frontend listing enrolled validators, funded keepers, user opt-in flow (plain wallet transactions), and per-user compounding history. Open-source, validator-branded.
 4. **Indexer.** Tracks delegations, accrued rewards, and epoch boundaries to feed the policy engine. (Note: Monad full nodes do not serve arbitrary historic state ([docs](https://docs.monad.xyz/developer-essentials/historical-data)); the indexer persists events itself.)
 
 ### 3.3 Compounding policy (the "six gates")
@@ -116,7 +116,7 @@ The keeper only compounds when **all** conditions hold — adapted from the stak
 
 1. **Epoch timing:** never compound inside the 5,000-round delay window or boundary block (avoids n+2 activation); target shortly before the next boundary.
 2. **Economics:** accrued rewards ≥ 10× the estimated gas cost of the compound transaction.
-3. **Gas reserve:** the transaction's max fee must not violate the user's Monad reserve-balance rules (§3.5).
+3. **Gas reserve:** the transaction's max fee must not violate the keeper's own reserve balance.
 4. **In-flight check:** no prior pending compound for the same (delegator, validator) pair.
 5. **Min interval:** respect a per-user minimum compounding interval (default: one per epoch).
 6. **Funding:** the target validator has funded the keeper for this delegator.
@@ -129,13 +129,12 @@ The keeper only compounds when **all** conditions hold — adapted from the stak
 
 ### 3.5 Security model
 
-**On-chain surface (minimal by construction).** The `AutoCompound` contract has one external entry point, one external call target (the staking precompile), and no ability to move funds. Compounding is idempotent and monotonic: the worst-case keeper misbehavior is a premature compound call — which still only adds the user's own rewards to their own stake with their own validator. There is no vector for theft, partial withdrawals, or re-delegation elsewhere.
+**On-chain surface (minimal by construction).** The `AutoCompoundVault` contract has one permissionless entry point, one external call target (the staking precompile), and value leaves it only through owner-called `withdrawTo()`. Compounding is idempotent and monotonic: the worst-case keeper misbehavior is a premature compound call — which still only adds the user's own rewards to their own stake with their own validator. There is no vector for theft, partial withdrawals, or re-delegation elsewhere.
 
-**Monad-specific constraints handled explicitly:**
+**Custody boundaries handled explicitly:**
 
-- **Reserve balance / 10 MON floor:** a 7702-delegated EOA cannot have its balance lowered below 10 MON ([docs](https://docs.monad.xyz/developer-essentials/eip-7702)). Users are informed at opt-in to keep ≥10 MON parked; keepers enforce gate #3 so sponsored transactions never violate the floor. Undelegating removes the restriction.
-- **CREATE/CREATE2 banned in delegated code:** irrelevant — the implementation contract contains none.
-- **Revocation:** a user revokes by submitting a second 7702 authorization with the empty-code designator. No keeper can block this.
+- **Owner-only staking and config.** `delegate`, `undelegate`, `withdraw`, `claimRewards`, config changes, and `withdrawTo` all require the owner's signature — the keeper can only ever call the permissionless `compoundFor`.
+- **Exit without cooperation.** The owner can pause auto-compounding (`configure(false, …)`) or undelegate and withdraw at any time; no keeper can block this.
 
 **Contrast with incumbents.** The Guardian security review of FastLane's shMON found reward-settlement bugs across its compounding layer — double-booked revenue, JIT-capturable unstake fees, stranded coinbase rewards, crank-liveness underflows ([Guardian](https://guardian.security/portfolio/fastlane/shmonad-updates-2026-08-21/)). These classes of bug are *structural* to pooled/custodial designs: they require internal ledgers, cohorts, and settlement cranks. The proposed design has none of these — it calls the protocol's own `compound()` on the user's own position and performs no internal accounting whatsoever.
 
@@ -180,20 +179,20 @@ The proposed service aligns on three axes:
 |---|---|---|
 | Yield delta shrinks further (APR falls as stake grows) | Likely; already fell 13%→7.4% | Position on UX/retention, not yield; validator-funded model unaffected by user yield expectations |
 | Small retail delegator base today (~9% of stake) | Real | Target validator operators as the paying customer; grow with unlock-driven staking demand |
-| 10 MON balance floor for 7702-delegated EOAs | Minor friction | Clear opt-in UX; auto-detect underfunded accounts; document undelegation as escape hatch |
+| Existing delegators must move stake into a vault once (undelegate → withdraw → re-delegate) | One-time friction | No loss during the move (withdrawal requests keep earning, verified on solonet); new delegations stake through the vault from day one |
+| Per-user vault deployment cost (operator pays gas) | Negligible | One deterministic CREATE2 deploy per user, amortized; Monad gas is cheap |
 | Foundation eligibility ambiguity (LST-adjacent?) | Low but existential for VDP teams | Written confirmation before launch (§5); fall back to positioning as validator-internal tooling |
 | Keeper liveness / censorship | Low (permissionless, replaceable) | Open keeper network; multiple funded keepers per validator; public status page |
 | Idea is "in the air" (DIY scaffold exists; validators build one-click UIs) | Medium | Ship fast; open-source the contract so forks accrue to the standard, not against it |
-| EIP-7702 wallet support still maturing | Medium | Feature-detect at opt-in; provide a per-user vault fallback path (custodial-lite) for wallets without 7702 signing |
 
 ---
 
 ## 7. Roadmap
 
 1. **Spec & confirm eligibility** — publish this design; get Foundation's position on VDP compatibility.
-2. **Contract + tests** — `AutoCompound` implementation (one function, whitelist, revocation), exhaustive tests against the precompile on testnet; independent audit (small scope: ~100 LOC).
+2. **Contract + tests** — `AutoCompoundVault` implementation (per-user, owner-only staking, permissionless compoundFor), exhaustive tests against the precompile on testnet; independent audit (small scope: ~170 LOC).
 3. **Keeper v1** — policy engine (six gates), epoch-boundary tracking, funding accounting per validator.
-4. **Frontend** — opt-in flow (one 7702 signature), validator enrollment, compounding history; validator-branded, open-source.
+4. **Frontend** — opt-in flow (plain wallet transactions), validator enrollment, compounding history; validator-branded, open-source.
 5. **Launch** — deploy to Monad mainnet; onboard the operator's own validator and delegators first; then open keeper funding to other validators.
 6. **Measure & report** — compounding volume, retained delegation, uptime; package as VDP impact documentation for the 6-month review cycle.
 
@@ -204,7 +203,6 @@ The proposed service aligns on three axes:
 - [Monad staking precompile — function reference](https://monad-docs.vercel.app/developer-essentials/staking/staking-precompile)
 - [Monad staking — consensus docs](https://docs.monad.xyz/monad-arch/consensus/staking)
 - [Monad staking contract source (GPL-3)](https://github.com/category-labs/monad/blob/7dc5df89224171b3e6b68bfae9dbdc01ca6ef85a/category/execution/monad/staking/staking_contract.cpp)
-- [EIP-7702 on Monad](https://docs.monad.xyz/developer-essentials/eip-7702)
 - [Monad historical data limitations](https://docs.monad.xyz/developer-essentials/historical-data)
 - [Chorus One — Monad staking explained](https://chorus.one/articles/monad-staking-explained-how-chorus-one-is-powering-the-next-generation-evm-layer-1)
 - [Kintsu SuperMON announcement](https://www.kintsu.xyz/blog/introducing-supermon-kintsu-s-automated-yield-engine-built-for-monad)

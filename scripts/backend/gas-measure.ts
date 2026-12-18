@@ -14,6 +14,8 @@
 // plus the fee (charged × effectiveGasPrice).
 //
 // Env overrides:
+//   GAS_MEASURE_NETWORK      MonadLocalnet | MonadTestnet | Monad (default MonadLocalnet)
+//   GAS_MEASURE_VALIDATOR_ID the validator id to measure against (default 1)
 //   GAS_MEASURE_FUND_MON     funding amount (default 5 MON)
 //   GAS_MEASURE_STAKE_MON    stake amount   (default 2 MON)
 //   GAS_MEASURE_TIMEOUT_MIN  max minutes per wait (default 90)
@@ -31,6 +33,7 @@ import {
   handleTx,
   l,
   monadStakingAbi,
+  NETWORK_CONFIG,
   Network,
   STAKING_GAS,
   STAKING_PRECOMPILE,
@@ -43,7 +46,9 @@ import { createProvider } from "../common";
 import { loadAdminSigner } from "./signer.node";
 import { getRpc } from "./utils";
 
-const VALIDATOR_ID = 1n; // solonet auto-registers its single validator as id 1
+const VALIDATOR_ID =
+  BigInt(process.env.GAS_MEASURE_VALIDATOR_ID ?? 0) || 1n; // solonet auto-registers its single validator as id 1
+const NETWORK = (process.env.GAS_MEASURE_NETWORK as Network) ?? Network.MonadLocalnet;
 const FUND_AMOUNT = parseEther(process.env.GAS_MEASURE_FUND_MON ?? "5");
 const STAKE_AMOUNT = parseEther(process.env.GAS_MEASURE_STAKE_MON ?? "2");
 const STEP_TIMEOUT_MS = Number(process.env.GAS_MEASURE_TIMEOUT_MIN ?? 90) * 60_000;
@@ -173,15 +178,16 @@ async function pollUntil(
 
 async function main() {
   const admin = await loadAdminSigner(); // ADMIN_PRIVATE_KEY on localnet — solonet dev account
-  const provider = createProvider(Network.MonadLocalnet, getRpc(Network.MonadLocalnet), admin);
+  const provider = createProvider(NETWORK, getRpc(NETWORK), admin);
   const user = privateKeyToAccount(generatePrivateKey());
   const rows: GasRow[] = [];
 
-  l("\n═══ Monad localnet gas measurement (real staking precompile) ═══\n");
+  l(`\n═══ Monad ${NETWORK} gas measurement (real staking precompile) ═══\n`);
 
   // 0. sanity: chain + validator registration
   const chainId = await provider.client.getChainId();
-  if (chainId !== 20143) throw new Error(`expected chain id 20143 (solonet), got ${chainId}`);
+  const expected = NETWORK === Network.MonadLocalnet ? 20143 : NETWORK_CONFIG[NETWORK].chain.id;
+  if (chainId !== expected) throw new Error(`expected chain id ${expected} (${NETWORK}), got ${chainId}`);
   const startEpoch = await getEpoch(provider);
   l(`chain id ${chainId} · epoch ${startEpoch.epoch}` +
     (startEpoch.inDelay ? " (in delay period)" : ""));

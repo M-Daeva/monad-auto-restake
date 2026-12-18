@@ -17,8 +17,9 @@ export interface EpochInfo {
 export interface PairState {
   delegator: Address;
   validatorId: bigint;
-  /** EOA carries delegated code (getCode non-empty) */
-  delegated: boolean;
+  /** The vault is deployed (getCode non-empty). An undeployed vault is skipped:
+   * a call to a codeless address succeeds without executing anything. */
+  vaultDeployed: boolean;
   autoCompoundEnabled: boolean;
   validatorExcluded: boolean;
   activeStake: bigint;
@@ -48,7 +49,7 @@ export type GateReason =
   | "warm-up"
   | "delay-window"
   | "too-close-to-boundary"
-  | "not-delegated"
+  | "not-deployed"
   | "disabled"
   | "excluded"
   | "no-active-stake"
@@ -86,7 +87,7 @@ export const DEFAULT_POLICY: PolicyConfig = {
  *   4. in-flight gate      (pending tx for the pair)
  *   5. min-interval gate   (one compound per epoch)
  *   6. funding gate        (V1: off-chain — enrollment set, applied by the caller)
- * Plus the on-chain safety gates (delegated / enabled / excluded / active stake).
+ * Plus the on-chain safety gates (vault deployed / enabled / excluded / active stake).
  */
 export function decide(
   pair: PairState,
@@ -97,7 +98,7 @@ export function decide(
   const skip = (reason: GateReason): GateDecision => ({ action: "skip", reason });
 
   // on-chain state gates first — cheapest and most important
-  if (!pair.delegated) return skip("not-delegated");
+  if (!pair.vaultDeployed) return skip("not-deployed");
   if (!pair.autoCompoundEnabled) return skip("disabled");
   if (pair.validatorExcluded) return skip("excluded");
   if (pair.activeStake === 0n) return skip("no-active-stake");

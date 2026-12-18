@@ -8,7 +8,7 @@
 
 ## 1. Executive Summary
 
-[VALIDATOR NAME] proposes to build and operate **Auto-Restake for Monad** — an open-source, non-custodial auto-compounding service for native MON staking, built on EIP-7702. It solves a real, protocol-level friction that affects every native delegator on Monad: rewards never compound automatically, and the protocol's short epochs (~4h12m) turn "stake and forget" into a permanent manual chore.
+[VALIDATOR NAME] proposes to build and operate **Auto-Restake for Monad** — an open-source, non-custodial auto-compounding service for native MON staking, built on per-user vault contracts. It solves a real, protocol-level friction that affects every native delegator on Monad: rewards never compound automatically, and the protocol's short epochs (~4h12m) turn "stake and forget" into a permanent manual chore.
 
 The service is deliberately designed to complement the VDP's goals rather than compete with them: it is **not an LST, not a vault, and not custodial**. It keeps delegators in direct native staking with their chosen validators — including small and mid-size validators that otherwise lose delegators to larger operators with better staking UX.
 
@@ -39,12 +39,12 @@ The result: compounding is a privilege of sophisticated, large, and attentive de
 
 A hosted, **non-custodial, validator-agnostic auto-compounding service** for direct native staking.
 
-**How it works (one signature, no custody):**
+**How it works (plain wallet transactions, no custody):**
 
-1. A delegator signs a single EIP-7702 authorization, delegating their address's *code* to our open-source, audited `AutoCompound` module. Keys and ownership never leave the user.
-2. A keeper network monitors accrued rewards and submits compounding transactions on the user's behalf, gas-sponsored by their validator.
-3. The user's delegation stays exactly where it is — direct, native, with their chosen validator. No derivative token, no pooling, no liquidity risk.
-4. Revocation is a single signature. The on-chain module can only call `compound()` toward validators the user delegates to; it has no ability to move funds.
+1. A delegator deploys a dedicated vault contract (`AutoCompoundVault`, deterministic per-user CREATE2 — our open-source, audited module) and stakes through it. Keys and ownership never leave the user; every staking and config action on the vault is owner-only.
+2. A keeper network monitors accrued rewards and submits compounding transactions on the vault's behalf, gas-sponsored by their validator.
+3. The delegation stays direct and native — the vault is a first-class delegator with the user's chosen validator. No derivative token, no pooling, no liquidity risk.
+4. Exit needs no cooperation: the user can pause auto-compounding, undelegate, and withdraw at any time. The vault's only non-owner entry point calls `compound()` toward validators the user delegates to; it has no ability to move funds out.
 
 **Who pays:** validators, not delegators. Operators fund compounding for their own delegators (≈0.6 MON/year per delegator — negligible against retained stake), making "auto-compounding included" a concrete, funded retention feature.
 
@@ -66,16 +66,16 @@ The VDP evaluates ecosystem contributions by their measured impact. This contrib
 
 ## 6. Public-Good Commitment
 
-- **Open source:** the `AutoCompound` contract, keeper, and frontend will be released under a permissive license (MIT) so any operator or team can run, fork, or audit them.
+- **Open source:** the `AutoCompoundVault` contract, keeper, and frontend will be released under a permissive license (MIT) so any operator or team can run, fork, or audit them.
 - **Validator-agnostic:** keeper funding and enrollment are open to all validators; we will publish onboarding documentation for other operators.
-- **Audited:** the on-chain surface is intentionally tiny (~100 LOC, one entry point, one external call target). We will commission an independent audit and publish the report.
+- **Audited:** the on-chain surface is intentionally tiny (~170 LOC, one permissionless entry point, one external call target, owner-only value exit). We will commission an independent audit and publish the report.
 
 ## 7. Deliverables & Timeline
 
 | Milestone | Timeline | Deliverable |
 |---|---|---|
 | M1 — Spec & eligibility | Month 1 | This proposal + technical spec; Foundation confirmation of eligibility |
-| M2 — Contract & testnet | Months 1–2 | `AutoCompound` deployed on Monad testnet; exhaustive epoch-timing tests |
+| M2 — Contract & testnet | Months 1–2 | `AutoCompoundVault` deployed on Monad testnet; exhaustive epoch-timing tests |
 | M3 — Audit | Month 3 | Independent audit of the contract; report published |
 | M4 — Keeper & frontend | Months 3–4 | Keeper v1 (policy engine), registry dashboard, opt-in UI |
 | M5 — Mainnet launch | Month 4 | Live service for our delegators; open keeper funding to other validators |
