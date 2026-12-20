@@ -6,7 +6,6 @@
 #   # or copy into /etc/caddy/Caddyfile and: systemctl reload caddy
 #
 api.example.com {
-    # must match the server's SERVER_PORT from .env (code default 8787;
-    # local dev here runs 8790)
+    # must match the server's SERVER_PORT from .env (code default 8787)
     reverse_proxy 127.0.0.1:8787
 }

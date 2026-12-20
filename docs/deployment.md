@@ -1,9 +1,9 @@
-# VPS Deployment (live localnet demo)
+# VPS Deployment (testnet demo)
 
 **Status:** Draft · December 2026
-**Companion docs:** `autocompound-spec.md` (protocol), `validator/` (validator ops), `KNOWLEDGE.md` (chain quirks)
+**Companion docs:** `autocompound-spec.md` (protocol), `KNOWLEDGE.md` (chain quirks)
 
-This doc covers the live-demo topology: solonet, the UI backend and the keeper on one VPS (pm2), the UI served from the same origin (no Vercel). One public https origin serves API + JSON-RPC proxy + static UI; the chain's RPC ports never face the internet.
+Testnet demo topology: the UI backend and the keeper on one VPS (pm2), the UI served from the same origin, the chain itself is the public Monad testnet. One public https origin serves API + JSON-RPC proxy + static UI. Localnet/solonet is out of scope here — it needs an 8GB+ box and a docker build; a small VPS can't run it.
 
 ## 1. Topology
 
@@ -16,122 +16,135 @@ config:
     primaryColor: '#000000'
 ---
 flowchart LR
-    Browser["Browser<br/>(Rabby + UI)"] -- "https · API /rpc /assets" --> Edge["caddy or cloudflared<br/>:443"]
+    Browser["Browser<br/>(Rabby + UI)"] -- "https · API /rpc /assets" --> Edge["caddy<br/>:443"]
     Edge --> Server["server (SERVER_PORT)<br/>(API · /rpc proxy · static UI)"]
-    Server -- "127.0.0.1:48080" --> Node["monad-solonet docker<br/>(RPC :48080 · dashboard :48082)"]
-    Keeper["keeper loop"] -- "127.0.0.1:48080" --> Node
+    Keeper["keeper loop"] -- "https" --> Chain["Monad testnet<br/>public RPC"]
+    Server -- "https (rpc proxy upstream)" --> Chain
     Server -. "enrollment.json (shared)" .-> Keeper
     linkStyle default stroke:green
 ```
 
-Why one origin: a browser page on `https://` cannot fetch `http://vps-ip:…` endpoints (mixed content) — that kills direct RPC reads *and* backend calls even when CORS is fine. Serving the UI from the backend makes every call same-origin, so CORS and mixed content both disappear; only `:443` is public.
+Why one origin: a browser page on `https://` cannot fetch `http://vps-ip:…` endpoints (mixed content), and routing wallet + UI RPC reads through the server's `/rpc` proxy also sidesteps any CORS limits on the public RPC. Serving the UI from the backend makes everything same-origin; only `:443` is public.
 
 ## 2. Prerequisites
 
-- VPS with Docker, bun, pm2 (`npm i -g pm2`), and either:
-  - a domain pointing at the VPS (→ Caddy, §7a), or
-  - a Cloudflare-managed domain (→ cloudflared named tunnel, §7b)
-- ssh access, firewall: allow `22` + `443` only
+- VPS — **1GB is plenty** for this topology (server + keeper + static UI; no chain, no docker)
+- ssh access; firewall: allow `22` + `443` only
+- a domain pointing at the VPS (→ Caddy, §7)
 
 ## 3. Repo setup on the VPS
 
+In order:
+
 ```bash
-git clone <repo> ~/monad-auto-restake && cd ~/monad-auto-restake
+# 1. SSH hardening FIRST (before any keys land on the box)
+#    on the desktop:  ssh-copy-id root@<vps>   → verify key login works
+#    on the VPS:
+passwd                                   # strong root password
+sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+systemctl restart ssh
+apt update && apt install -y fail2ban && systemctl enable --now fail2ban
+
+# 2. bun (standalone installer — no node needed first)
+curl -fsSL https://bun.sh/install | bash
+source ~/.bashrc                         # installer adds ~/.bun/bin to PATH
+bun --version
+
+# 3. pm2 (the only thing that needs node/npm)
+apt install -y nodejs npm
+npm i -g pm2
+
+# 4. Foundry (forge/cast) — needed for `forge build` only; PATH export BEFORE foundryup
+curl -L https://foundry.paradigm.xyz | bash
+export PATH="$PATH:$HOME/.foundry/bin"
+foundryup
+forge --version
+
+# 5. repo
+git clone https://github.com/M-Daeva/monad-auto-restake ~/monad-auto-restake && cd ~/monad-auto-restake
+git submodule update --init --recursive   # lib/forge-std; or clone with --recurse-submodules
 bun install
-# forge build + codegen (the backend reads out/ artifacts):
-bun run build
+bun run build           # forge build + codegen. First run downloads solc 0.8.30
+                        # (pinned in foundry.toml). out/ is gitignored — the
+                        # backend's vault derivation needs this build HERE.
 ```
 
-`.env` at the repo root (loaded by `scripts/backend/envs.ts` — cwd-independent):
+## 4. Env file, admin key, funding, factory check
 
 ```bash
-# localnet demo: throwaway key is fine. The SAME key is the faucet funder,
-# the vault-deploy payer and the keeper.
-ADMIN_PRIVATE_KEY=0x…
+# the VPS uses its OWN env file — .env-remote (loaded via ENV_FILE, set in the
+# pm2 env block; the code's default .env is for local testing only):
+cp env-remote-example .env-remote
+# edit .env-remote: ADMIN_PRIVATE_KEY (fresh throwaway, below), SERVER_PORT,
+# SERVER_STATIC_DIR (/root/monad-auto-restake-ui-dist — the §5 rsync target)
+
+# fresh throwaway TESTNET key, generated ON the VPS, one copy only (.env* is gitignored):
+cast wallet new          # prints address + private key → ADMIN_PRIVATE_KEY
+# fund it at https://faucet.monad.xyz (captcha, ~1 claim/12h — claim a few
+# times over a day or two to cover keeper gas + vault deploys), then verify:
+cast balance 0x<admin> --rpc-url https://testnet-rpc.monad.xyz
+
+# no contract deploys: per-user vaults deploy on demand via Arachnid's CREATE2
+# factory (vault-address.ts) and the staking precompile is built in — just
+# confirm the factory has code on testnet (non-"0x" output = present):
+cast code 0x4e59b44847b379578588920cA78FbF26c0B4956C --rpc-url https://testnet-rpc.monad.xyz
 ```
 
-Keep the key out of `ecosystem.config.cjs`; pm2 merges `env` into the process env, `.env` handles the secret.
-
-## 4. Solonet: boot + stage the demo state
-
-The VPS chain is a *fresh* localnet — repeat the local setup once, then freeze it:
-
-```bash
-bun run localnet start          # boots the chain (RPC 48080, dashboard 48082)
-forge script script/Deploy.s.sol --rpc-url http://127.0.0.1:48080 --broadcast  # contracts
-# + validator setup / stake (docs/validator/setup.md) and staging:
-# enroll a sample pair, fund the faucet admin, warm a vault
-bun run localnet pause          # stops block production, PRESERVES state
-```
-
-Demo day: `bun run localnet start` resumes the staged chain. (`stop` wipes it — `docs/validator/` and `KNOWLEDGE.md` §4 have the details.)
+The one key is everything: the server pays vault-deploy gas, the keeper pays `compoundFor` gas. Plaintext in `.env-remote` is fine — it's a worthless testnet key. (Mainnet would use `ADMIN_KEYSTORE` + password file or `forge script --ledger` per `signer.node.ts`.) Keep the key out of `ecosystem.config.cjs`.
 
 ## 5. UI: build once, host anywhere
 
-The build is **origin-agnostic**: `VITE_BACKEND_URL=""` (empty → `fetch("/…")` resolves to the page origin — the `??` default in `networks.ts` only fires on *undefined*, not empty) and `VITE_MONAD_LOCALNET_RPC="/rpc"`. The resulting `dist/` contains no hostname, so the same build works behind a domain or a tunnel whose URL changes every restart.
+The build is **origin-agnostic**: `VITE_BACKEND_URL=""` (empty → `fetch("/…")` resolves to the page origin — the `??` default in `networks.ts` only fires on *undefined*, not empty) and `VITE_MONAD_TESTNET_RPC="/rpc"` (chain reads + wallet RPC go through the server's proxy). The resulting `dist/` contains no hostname, so the same build works behind any domain.
 
-Build locally and rsync up (`~/dev/monad-auto-restake-ui/deploy-vps.sh`):
+One command from the main repo does it all (`scripts/deploy-ui.sh`): build the UI in the sibling repo (env passed inline — no `.env` needed there), stage `dist/` into `ui-dist/` (gitignored), rsync to the VPS:
 
 ```bash
-cd ~/dev/monad-auto-restake-ui && ./deploy-vps.sh
+VPS_SSH=root@<vps> bash scripts/deploy-ui.sh
 ```
 
-(or build on the VPS if it has ~1GB free RAM: `bun install && VITE_BACKEND_URL= VITE_MONAD_LOCALNET_RPC=/rpc bun run build`).
-
-Known cosmetic issue: the localnet "explorer" link in the UI derives from the RPC URL, so it points at the site root. Harmless; if you want the solonet dashboard visible during the demo, route `/dash/*` → `127.0.0.1:48082` in Caddy/cloudflared and hardcode the explorer URL in the UI's `chains.ts`.
+(`UI_REPO` and `VPS_UI_DIR` are overridable; see the script header.) `SERVER_STATIC_DIR` must point at the `dist/` directory itself (not `dist/assets`) and match the rsync target — the script rsyncs into `~/monad-auto-restake-ui-dist`, the same default `ecosystem.config.cjs` uses. Alternatively, if the VPS had ~1GB free RAM, the UI could be built there: `bun install && VITE_BACKEND_URL= VITE_MONAD_TESTNET_RPC=/rpc bun run build`.
 
 ## 6. Processes (pm2)
 
 ```bash
-# edit cwd paths in ecosystem.config.cjs first
+# edit paths in ecosystem.config.cjs first (server + keeper only — no chain entry)
+pm2 delete all
 pm2 start ecosystem.config.cjs
 pm2 save && pm2 startup
+pm2 logs restake-server
 ```
-
-Three processes:
 
 | process | what it runs | notes |
 |---|---|---|
-| `restake-solonet` | `scripts/localnet.sh start` | prefer docker's restart policy; this entry re-boots after a VPS reboot |
-| `restake-server` | `bun run server` (→ `server-elysia` after §9) | API + `/rpc` + static UI; `SERVER_STATIC_DIR` = the rsync target |
-| `restake-keeper` | `bun run keeper` | hardcodes `MonadLocalnet` (`keeper.ts`) — matches this demo |
+| `restake-server` | `bun run server-elysia` | API + `/rpc` + static UI + swagger at `/swagger`; faucet disabled on testnet by design |
+| `restake-keeper` | `bun run keeper` | `KEEPER_NETWORK=MonadTestnet`; epoch geometry (50,000 blocks) built in |
 
-The server and keeper share `scripts/backend/keeper-enrollment.json` (and `keeper-state.json`) on the VPS filesystem — run both from the repo root so the default paths line up.
+The server and keeper share `scripts/backend/keeper-enrollment.json` (and `keeper-state.json`) — run both from the repo root so the default paths line up.
 
-## 7. TLS in front
-
-### a. Caddy (domain → VPS)
+## 7. TLS (Caddy)
 
 ```bash
 caddy run --config deploy/Caddyfile   # or /etc/caddy/Caddyfile + systemctl reload caddy
 ```
 
-Let's Encrypt is automatic; `api.example.com → 127.0.0.1:8787` is the whole config because `/rpc` and the UI are in-server.
+Let's Encrypt is automatic; `api.example.com → 127.0.0.1:<SERVER_PORT>` is the whole config because `/rpc` and the UI are in-server (the `deploy/Caddyfile` carries this note).
 
-### b. cloudflared named tunnel (no open ports)
+## 8. Verification + demo prep
 
-`deploy/cloudflared.yml` has the full recipe: `tunnel create` + `route dns`, then `cloudflared tunnel --config deploy/cloudflared.yml run` (service-ify it: `cloudflared service install`). Quick tunnels work for ad-hoc demos — the origin-agnostic build (§5) is why the churning URL doesn't matter.
+```bash
+curl https://api.example.com/info     # network MonadTestnet, chainId 10143, keeper address
+curl -X POST https://api.example.com/rpc -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
+```
 
-## 8. Demo-day checklist
-
-- [ ] `pm2 status` — three green processes
-- [ ] `curl https://api.example.com/info` — epoch + keeper address respond
-- [ ] `curl -X POST https://api.example.com/rpc -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'` — proxied block height
-- [ ] UI loads over https; add the network in Rabby (RPC `https://api.example.com/rpc`, chain id **20143**)
-- [ ] faucet → delegate → enroll → keeper compounds (~1 min restake periods on the fast-epoch override)
-- [ ] keep an eye on the admin's balance (faucet + vault deploys + keeper gas all spend from it) and the in-memory faucet cooldown (per-address, resets on server restart)
+- UI loads over https; add the network in Rabby: RPC `https://api.example.com/rpc`, chain id **10143**.
+- **Re-verify precompile getter names on testnet** (KNOWLEDGE.md §5): a newer upstream snapshot renamed getters (`getDelegations` → `getValidatorsForDelegator`); `find-validator` and the UI Validators tab use them and fail loudly if renamed. Pick a registered testnet validator via `bun run find-validator` / the Validators tab — you don't need your own.
+- **Demo pacing**: testnet epochs are ~4h12m and the keeper compounds once per epoch — nobody watches a compound happen live. Pre-stage: delegate + enroll a demo account before the session; the UI then shows live vault/keeper state, epoch countdown and compound history.
+- **Attendee faucet friction**: the backend faucet is disabled on testnet (by design → official faucet, captcha). Pre-fund a couple of demo addresses and hand them out.
+- Watch the admin balance: vault deploys + keeper gas all spend from it (in-memory faucet cooldown is localnet-only and irrelevant here).
 
 ## 9. Elysia port (`server-elysia.ts`)
 
 A drop-in port of the server with the same endpoints/shapes, plus swagger at `/swagger`, helmet, schema validation and a per-IP rate limit (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_SEC`, defaults 300 req/min — raise it for a roomful of people behind one NAT). Unit-tested with a fake provider (`scripts/tests/server-elysia.test.ts`).
 
-Swap plan: run it on the VPS (`pm2` args → `run server-elysia`) and smoke-test the UI against it; when happy, delete `server.ts` and the old entry. The pattern mirrors `~/dev/orbit-controller-elysia` (cors/swagger/helmet/rate-limit); deliberately **no prisma** — enrollment stays the JSON file the keeper reads.
-
-## 10. Alternative: UI on Vercel
-
-Works, with two extra moving parts:
-
-1. **Build-time env**: set `VITE_BACKEND_URL=https://api.example.com` and `VITE_MONAD_LOCALNET_RPC=https://api.example.com/rpc` in Vercel, rebuild on every URL change.
-2. **CORS**: `SERVER_CORS_ORIGIN=https://<app>.vercel.app` (the *page* origin, not the API host).
-
-Mixed content is still solved by §7 — the difference is only where the UI assets live. Vercel's preview branches make this attractive for testnet staging later.
+`server-elysia.ts` is the one and only backend (`server.ts` was deleted after the swap); swagger lives at `/swagger`. The pattern mirrors `~/dev/orbit-controller-elysia` (cors/swagger/helmet/rate-limit); deliberately **no prisma** — enrollment stays the JSON file the keeper reads.

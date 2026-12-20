@@ -2,9 +2,10 @@
 node_modules/
 out/
 cache/
+ui-dist/          # staged UI build (scripts/deploy-ui.sh)
 
 # secrets — never commit
-.env
+.env*
 .test-wallets/
 *.pw
 
