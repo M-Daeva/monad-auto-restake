@@ -82,8 +82,8 @@ cp env-remote-example .env-remote
 
 # fresh throwaway TESTNET key, generated ON the VPS, one copy only (.env* is gitignored):
 cast wallet new          # prints address + private key → ADMIN_PRIVATE_KEY
-# fund it at https://faucet.monad.xyz (captcha, ~1 claim/12h — claim a few
-# times over a day or two to cover keeper gas + vault deploys), then verify:
+# fund it at https://faucet.monad.xyz (captcha, up to 50 MON per 24 h — claim
+# a few times over a day or two to cover keeper gas + vault deploys), then verify:
 cast balance 0x<admin> --rpc-url https://testnet-rpc.monad.xyz
 
 # no contract deploys: per-user vaults deploy on demand via Arachnid's CREATE2
@@ -150,3 +150,22 @@ curl -X POST https://api.example.com/rpc -H 'content-type: application/json' \
 A drop-in port of the server with the same endpoints/shapes, plus swagger at `/swagger`, helmet, schema validation and a per-IP rate limit (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_SEC`, defaults 300 req/min — raise it for a roomful of people behind one NAT). Unit-tested with a fake provider (`scripts/tests/server-elysia.test.ts`).
 
 `server-elysia.ts` is the one and only backend (`server.ts` was deleted after the swap); swagger lives at `/swagger`. The pattern mirrors `~/dev/orbit-controller-elysia` (cors/swagger/helmet/rate-limit); deliberately **no prisma** — enrollment stays the JSON file the keeper reads.
+
+## 10. Updating the deployment (redeploys)
+
+Both pm2 processes run from `~/monad-auto-restake`, so shipping a backend change is a pull + restart — bun runs the TS directly, there is no build step for the server/keeper themselves. Rebuild only when an input they read changed:
+
+```bash
+cd ~/monad-auto-restake
+git pull
+bun install           # only when package.json / bun.lock changed
+bun run build         # only when contracts changed: the vault derivation reads
+                      # out/AutoCompoundVault.json, so a contract change MUST be
+                      # rebuilt before the next vault deploy
+pm2 restart restake-server restake-keeper
+```
+
+- `pm2 restart` loads the new code immediately (autorestart also covers it, but restart is instant). If `ecosystem.config.cjs` itself changed, use `pm2 startOrReload ecosystem.config.cjs && pm2 save` instead.
+- **UI changes don't touch the backend**: rebuild + rsync per §5 (`VPS_SSH=root@<ip> bash scripts/deploy-ui.sh`). The server serves the new `dist/` from disk on the next request — no restart needed.
+- Verify after a redeploy: `curl https://<hostname>/info` (network, chain id and keeper address must look right), then `pm2 logs restake-server --lines 20`.
+- **Vault deploys failing with a cryptic RPC error** (e.g. "Missing or invalid parameters.") almost always means the admin is out of MON: the public testnet RPC rejects an underfunded `sendRawTransaction` with a generic `-32000`. Check `cast balance 0x<admin> --rpc-url https://testnet-rpc.monad.xyz`, fund at faucet.monad.xyz if needed. (The current server surfaces the real reason and refuses with an actionable message when the keeper signer has < 0.2 MON.)

@@ -31,8 +31,10 @@ import { rateLimit } from "elysia-rate-limit";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import {
+  BaseError,
   decodeFunctionResult,
   encodeFunctionData,
+  formatEther,
   getAddress,
   isAddress,
   parseEther,
@@ -74,6 +76,22 @@ const EPOCH_GEOMETRY: Record<number, { length: number; delay: number }> = {
 };
 
 // ── tx serialization ─────────────────────────────────────────────────────────
+
+/** First useful line of an error for API responses. viem RPC errors wrap the
+ * real reason (e.g. "Signer had insufficient balance") in `cause.details` —
+ * the outer message's first line is generic ("Missing or invalid
+ * parameters.") and useless to a user. */
+function errorLine(error: unknown): string {
+  if (error instanceof BaseError) {
+    const found = error.walk(
+      (e) => typeof (e as { details?: string }).details === "string",
+    ) as { details?: string } | null;
+    if (found?.details) return found.details;
+  }
+  const cause = (error as { cause?: { details?: string } }).cause;
+  if (cause?.details) return cause.details;
+  return (error as Error).message.split("\n")[0];
+}
 
 /** Serializes faucet/vault txs so concurrent requests don't race on nonces. */
 function makeMutex() {
@@ -206,9 +224,8 @@ export function buildApp({
     .use(rateLimit({ duration: RATE_LIMIT_WINDOW_SEC * 1000, max: RATE_LIMIT_MAX }))
     .use(swagger({ path: "/swagger" }))
     .onError(({ code, error, set }) => {
-      const message = (error as Error).message.split("\n")[0];
       set.status = code === "VALIDATION" ? 400 : 500;
-      return { error: message };
+      return { error: errorLine(error) };
     })
 
     // ── GET /info ──────────────────────────────────────────────────────────
@@ -295,8 +312,23 @@ export function buildApp({
     )
     .post(
       "/vault/deploy",
-      async ({ body }) => {
+      async ({ body, set }) => {
         const owner = getAddress(body.owner);
+        // Pre-flight: the public testnet RPC rejects an underfunded sender
+        // with a generic -32000 — fail here with an actionable message
+        // instead of "Missing or invalid parameters." Deploy ≈ 1.2M gas ≈
+        // 0.15 MON at current fees; require a little headroom.
+        try {
+          const balance = await client.getBalance({ address: signer.address });
+          if (balance < parseEther("0.2")) {
+            set.status = 402;
+            return {
+              error: `keeper signer ${signer.address} has only ${Number(formatEther(balance)).toFixed(4)} MON on ${NETWORK} — fund it at https://faucet.monad.xyz (up to 50 MON / 24 h) and retry`,
+            };
+          }
+        } catch {
+          /* balance probe failed — proceed; the send error will surface the reason */
+        }
         const result = await withTxLock(() => deployVault(NETWORK, owner));
         return {
           owner,
