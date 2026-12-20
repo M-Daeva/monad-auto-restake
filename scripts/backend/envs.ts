@@ -3,7 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { Network } from "../common/config";
 
-const envPath = path.resolve(import.meta.dirname, "../../.env");
+// ENV_FILE overrides the default .env location — the VPS runs with
+// ENV_FILE=…/.env-remote (set in the pm2 env block). Local dev uses the
+// default .env. NB: ENV_FILE itself must come from the process environment
+// (pm2/shell) — dotenv only fills in what isn't already set.
+const envPath = process.env.ENV_FILE
+  ? path.resolve(process.env.ENV_FILE)
+  : path.resolve(import.meta.dirname, "../../.env");
 if (fs.existsSync(envPath)) {
   dotenv.config({ path: envPath, quiet: true });
 }

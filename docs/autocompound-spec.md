@@ -69,7 +69,7 @@ flowchart LR
 2. **Keeper** — off-chain policy engine + transaction submitter. §4.
 3. **`CompoundFunding`** — on-chain escrow where validators deposit MON and authorizes keeper fees by EIP-712 signature. §5.
 4. **Indexer** — persists `AutoCompoundExecuted` events (users, validators, epochs, gas) for the registry dashboard and funding claims. §6.
-5. **Registry / dashboard** — public frontend (`~/dev/monad-auto-restake-ui`, Vite + wagmi): validator selection, delegate/undelegate/withdraw/claim, opt-in with per-cluster restake periods (localnet 1m/5m/20m/1h · testnet 1h/6h/24h · mainnet 1w/2w/1mo), keeper enrollment. Backed by `scripts/backend/server.ts` (faucet, vault deploy/derivation, enrollment API).
+5. **Registry / dashboard** — public frontend (`~/dev/monad-auto-restake-ui`, Vite + wagmi): validator selection, delegate/undelegate/withdraw/claim, opt-in with per-cluster restake periods (localnet 1m/5m/20m/1h · testnet 1h/6h/24h · mainnet 1w/2w/1mo), keeper enrollment. Backed by `scripts/backend/server-elysia.ts` (faucet, vault deploy/derivation, enrollment API).
 
 ---
 

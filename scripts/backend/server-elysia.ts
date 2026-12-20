@@ -1,8 +1,8 @@
-// server-elysia.ts — the UI backend on Elysia: a framework port of server.ts.
-// Same endpoints, same JSON shapes, same env vars — plus swagger docs, helmet
-// headers, per-IP rate limiting and schema-validated bodies. server.ts stays
-// the demo path until this is validated on the VPS; then delete server.ts and
-// point pm2 at this entry (docs/deployment.md §9).
+// server-elysia.ts — the UI backend on Elysia (the only backend: the hand-rolled
+// Bun.serve server.ts was deleted after this port was validated on the VPS).
+// Endpoints: faucet, vault deploy/derivation, keeper enrollment, /rpc proxy,
+// static UI — plus swagger docs, helmet headers, per-IP rate limiting and
+// schema-validated bodies (docs/deployment.md §9).
 //
 //   bun run server-elysia
 //
@@ -28,8 +28,8 @@ import { swagger } from "@elysiajs/swagger";
 import { Elysia, t } from "elysia";
 import { helmet } from "elysia-helmet";
 import { rateLimit } from "elysia-rate-limit";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, extname, join } from "node:path";
 import {
   decodeFunctionResult,
   encodeFunctionData,
@@ -114,6 +114,30 @@ function writeEnrollment(path: string, enrollment: Enrollment) {
   );
 }
 
+// ── static UI ────────────────────────────────────────────────────────────────
+
+/** MIME types for the static UI bundle (the server serves the SPA itself). */
+const STATIC_MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+/** Serves a static file via node:fs so the handler works under Bun AND Node
+ * (vitest workers are Node — Bun.file would crash there). */
+function staticFile(filePath: string): Response {
+  return new Response(readFileSync(filePath), {
+    headers: {
+      "content-type": STATIC_MIME[extname(filePath).toLowerCase()] ?? "application/octet-stream",
+    },
+  });
+}
+
 // ── app ──────────────────────────────────────────────────────────────────────
 
 export interface ServerDeps {
@@ -138,8 +162,11 @@ export function buildApp({
 }: ServerDeps) {
   const { client } = provider;
   const withTxLock = makeMutex();
-  // per-address faucet cooldown (in-memory, like server.ts)
+  // per-address faucet cooldown (in-memory)
   const faucetCooldown = new Map<Address, number>();
+  // read at build time (not module import) so tests can control it — the
+  // module-level read would leak the dev machine's .env into test runs
+  const staticDir = process.env.SERVER_STATIC_DIR;
 
   /** 40-hex-char address shape; handlers checksum-normalize via getAddress(). */
   const addressSchema = t.String({ pattern: "^0x[0-9a-fA-F]{40}$" });
@@ -316,12 +343,13 @@ export function buildApp({
 
     // ── static UI + 404 (optional, for VPS deployments) ────────────────────
     .all("*", async ({ request, path, set }) => {
-      if (request.method === "GET" && STATIC_DIR) {
+      if (request.method === "GET" && staticDir) {
         const rel = path === "/" ? "index.html" : path;
-        const file = Bun.file(join(STATIC_DIR, rel));
-        if (await file.exists()) return new Response(file);
-        const index = Bun.file(join(STATIC_DIR, "index.html"));
-        if (await index.exists()) return new Response(index);
+        const filePath = join(staticDir, rel);
+        if (existsSync(filePath) && statSync(filePath).isFile()) return staticFile(filePath);
+        // SPA fallback: unknown paths serve index.html
+        const index = join(staticDir, "index.html");
+        if (existsSync(index) && statSync(index).isFile()) return staticFile(index);
       }
       set.status = 404;
       return { error: "not found" };

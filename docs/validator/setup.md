@@ -19,7 +19,7 @@ config:
 flowchart TB
     Wallet["Delegator's wallet<br/>(Rabby/MetaMask, any injected wallet)"]
     UI["UI — Vite + wagmi<br/>(own repo; served by the backend or a dev server)"]
-    Server["server.ts — UI backend<br/>bun run server"]
+    Server["server-elysia.ts — UI backend<br/>bun run server-elysia"]
     Keeper["keeper.ts<br/>bun run keeper"]
     Enrollment["keeper-enrollment.json<br/>(shared file, live reload)"]
     Chain["Monad testnet<br/>(chain id 10143 — vaults + staking precompile)"]
@@ -119,7 +119,7 @@ SERVER_NETWORK=MonadTestnet
 ## 6. Start the backend
 
 ```bash
-bun run server
+bun run server-elysia
 ```
 
 Verify: `curl -s localhost:8787/info | jq .` shows `network: "MonadTestnet"`, `chainId: 10143`, the `keeper` address (= your ADMIN address), the current `epoch` (with `inDelay`), and the enrollment pairs.
@@ -228,7 +228,7 @@ If a delegator already stakes from their wallet directly, their stake must move 
 
 ## 13. Day-to-day operations
 
-- **Run as services.** `bun run server` and `bun run keeper` under systemd/pm2/docker with log rotation; both are single-file Node/Bun processes with no build step.
+- **Run as services.** `bun run server-elysia` and `bun run keeper` under systemd/pm2/docker with log rotation; both are single-file Node/Bun processes with no build step.
 - **Backups:** `keeper-enrollment.json`, `keeper-state.json`, the keystore (off the server), and the keeper logs (funding statements).
 - **Funds:** monitor the ADMIN balance; top up before it approaches `KEEPER_RESERVE_MON`; the economics gate pauses compounding rather than overpaying on gas spikes.
 - **Upgrades:** `git pull` both repos; re-run `bun install`/`npm install`; **keep the UI `abis.ts` and the backend vault ABI in sync with `AutoCompoundVault.sol`** if the contract changes.

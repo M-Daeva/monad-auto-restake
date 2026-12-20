@@ -11,6 +11,7 @@
 //
 // Env:
 //   KEEPER_ENROLLMENT       path to the enrollment JSON (default below)
+//   KEEPER_NETWORK          MonadLocalnet | MonadTestnet | Monad (default MonadLocalnet)
 //   KEEPER_STATE            path to the keeper state JSON (default below)
 //   KEEPER_INTERVAL_MS      poll interval (default 10_000)
 //   KEEPER_MAX_COMPOUNDS    exit after N successful compounds (default 0 = unlimited)
@@ -229,7 +230,8 @@ const pairKey = (delegator: Address, validatorId: bigint) =>
 
 async function main() {
   const keeper = await loadAdminSigner();
-  const provider = createProvider(Network.MonadLocalnet, getRpc(Network.MonadLocalnet), keeper);
+  const network = (process.env.KEEPER_NETWORK as Network) ?? Network.MonadLocalnet;
+  const provider = createProvider(network, getRpc(network), keeper);
   const chainId = await provider.client.getChainId();
 
   const geometry = EPOCH_GEOMETRY[chainId];
@@ -237,7 +239,7 @@ async function main() {
   const epochLength = EPOCH_LENGTH || geometry.length;
   const epochDelay = EPOCH_DELAY || geometry.delay;
 
-  // reloaded every loop: the UI backend (server.ts /enrollment) edits this file live.
+  // reloaded every loop: the UI backend (server-elysia.ts /enrollment) edits this file live.
   // An empty set is fine — pairs arrive as users opt in through the UI.
   const readEnrollment = (): Enrollment => {
     const enrollment: Enrollment = JSON.parse(fs.readFileSync(ENROLLMENT_PATH, "utf8"));
