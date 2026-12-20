@@ -1,11 +1,17 @@
-# deploy/Caddyfile — TLS termination for the VPS demo (docs/deployment.md).
+# deploy/Caddyfile — TLS termination for the VPS demo (docs/deployment.md §7).
 # The backend serves /rpc and the static UI itself, so one reverse proxy
-# covers the whole origin. Only :443 faces the internet.
+# covers the whole origin. Only :443 (and :80 for the ACME challenge) faces
+# the internet.
 #
-#   caddy run --config deploy/Caddyfile
-#   # or copy into /etc/caddy/Caddyfile and: systemctl reload caddy
+# The apt package runs caddy as a systemd service (admin API on :2019) — adopt
+# it instead of running a second instance:
+#   cp deploy/Caddyfile /etc/caddy/Caddyfile && systemctl reload caddy
 #
-api.example.com {
-    # must match the server's SERVER_PORT from .env (code default 8787)
-    reverse_proxy 127.0.0.1:8787
+# No domain? <ip>.nip.io is a FREE IP-based hostname: nip.io resolves
+# <ip>.nip.io to <ip>, and Let's Encrypt issues a real cert for it (bare IPs
+# can't get certs). If issuance hits nip.io's shared rate limit, switch to
+# <ip>.sslip.io and reload. Replace with a real domain whenever.
+<ip>.nip.io {
+    # must match SERVER_PORT from the env file (env-remote-example: 8790)
+    reverse_proxy 127.0.0.1:8790
 }

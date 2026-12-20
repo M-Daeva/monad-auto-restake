@@ -29,8 +29,10 @@ Why one origin: a browser page on `https://` cannot fetch `http://vps-ip:…` en
 ## 2. Prerequisites
 
 - VPS — **1GB is plenty** for this topology (server + keeper + static UI; no chain, no docker)
-- ssh access; firewall: allow `22` + `443` only
-- a domain pointing at the VPS (→ Caddy, §7)
+- ssh access; firewall: allow `22`, `80`, `443` (`80` is needed for Let's Encrypt's HTTP-01 challenge)
+- a hostname pointing at the VPS (→ Caddy, §7) — a real domain, or a free
+  IP-based hostname (`<ip>.nip.io` / `.sslip.io`): Let's Encrypt
+  does NOT issue certs for bare IPs, so no hostname = no trusted https
 
 ## 3. Repo setup on the VPS
 
@@ -99,7 +101,7 @@ The build is **origin-agnostic**: `VITE_BACKEND_URL=""` (empty → `fetch("/…"
 One command from the main repo does it all (`scripts/deploy-ui.sh`): build the UI in the sibling repo (env passed inline — no `.env` needed there), stage `dist/` into `ui-dist/` (gitignored), rsync to the VPS:
 
 ```bash
-VPS_SSH=root@<vps> bash scripts/deploy-ui.sh
+VPS_SSH=root@<ip> bash scripts/deploy-ui.sh
 ```
 
 (`UI_REPO` and `VPS_UI_DIR` are overridable; see the script header.) `SERVER_STATIC_DIR` must point at the `dist/` directory itself (not `dist/assets`) and match the rsync target — the script rsyncs into `~/monad-auto-restake-ui-dist`, the same default `ecosystem.config.cjs` uses. Alternatively, if the VPS had ~1GB free RAM, the UI could be built there: `bun install && VITE_BACKEND_URL= VITE_MONAD_TESTNET_RPC=/rpc bun run build`.
@@ -127,7 +129,7 @@ The server and keeper share `scripts/backend/keeper-enrollment.json` (and `keepe
 caddy run --config deploy/Caddyfile   # or /etc/caddy/Caddyfile + systemctl reload caddy
 ```
 
-Let's Encrypt is automatic; `api.example.com → 127.0.0.1:<SERVER_PORT>` is the whole config because `/rpc` and the UI are in-server (the `deploy/Caddyfile` carries this note).
+Let's Encrypt is automatic; `<hostname> → 127.0.0.1:<SERVER_PORT>` is the whole config because `/rpc` and the UI are in-server (the `deploy/Caddyfile` carries this note). No domain? Use the free IP-based hostname `<vps-ip>.nip.io` (or `.sslip.io`) — it resolves to the VPS and Let's Encrypt issues a real cert for it; bare IPs can't get certs. If issuance fails with a rate-limit error (nip.io's LE quota is shared), switch to sslip.io and reload.
 
 ## 8. Verification + demo prep
 
