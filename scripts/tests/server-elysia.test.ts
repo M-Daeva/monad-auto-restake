@@ -38,6 +38,9 @@ function request(method: string, path: string, body?: unknown) {
 }
 
 beforeEach(async () => {
+  // the dev machine's .env leaks into the test process via dotenv — the 404
+  // test requires no static dir
+  delete process.env.SERVER_STATIC_DIR;
   enrollmentDir = mkdtempSync(join(tmpdir(), "restake-enrollment-"));
   enrollmentPath = join(enrollmentDir, "keeper-enrollment.json");
   app = buildApp({

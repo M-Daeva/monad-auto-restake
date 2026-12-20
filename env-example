@@ -1,0 +1,35 @@
+# env-example →  cp env-example .env   (LOCAL testing only)
+#
+# Local development config: solonet localnet, dev account #0, server on 8790,
+# built UI served from the sibling UI repo. The code loads .env by default
+# (scripts/backend/envs.ts); the VPS uses .env-remote instead (ENV_FILE).
+
+# ── RPC ──────────────────────────────────────────────────────────────────────
+MONAD_LOCALNET_RPC_URL=http://127.0.0.1:48080
+
+# ── signer ───────────────────────────────────────────────────────────────────
+# localnet only: solonet's PUBLIC dev account #0 (hardhat "test test … junk"
+# mnemonic). Safe to keep in .env — the account only exists on the local chain.
+ADMIN_PRIVATE_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+
+# ── server (scripts/backend/server-elysia.ts) ────────────────────────────────
+SERVER_NETWORK=MonadLocalnet
+SERVER_PORT=8790                        # code default 8787
+# serve the built UI from the backend — MUST point at dist/ itself, not dist/assets
+SERVER_STATIC_DIR="../monad-auto-restake-ui/dist"
+# optional knobs (defaults shown):
+# FAUCET_ENABLED=1                      # default: on for MonadLocalnet
+# FAUCET_AMOUNT_MON=30
+# FAUCET_COOLDOWN_SEC=60
+# RATE_LIMIT_MAX=300                    # per-IP requests per window
+# RATE_LIMIT_WINDOW_SEC=60
+# SERVER_RPC_PROXY_URL=http://127.0.0.1:48080   # default: this network's RPC
+
+# ── keeper (scripts/backend/keeper/keeper.ts) ────────────────────────────────
+KEEPER_NETWORK=MonadLocalnet
+KEEPER_INTERVAL_MS=10000
+# optional knobs: KEEPER_MAX_COMPOUNDS / KEEPER_RESERVE_MON / KEEPER_MARGIN_BLOCKS /
+# KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY — see keeper.ts header
+
+# ── localnet (scripts/localnet.sh) ───────────────────────────────────────────
+# SOLONET_DIR=$HOME/dev/monad-solonet    # default; override if elsewhere

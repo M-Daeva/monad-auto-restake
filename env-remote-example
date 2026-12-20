@@ -1,0 +1,39 @@
+# env-remote-example →  cp env-remote-example .env-remote   (on the VPS)
+#
+# VPS config for the public testnet (docs/deployment.md). This file is ONLY
+# read when ENV_FILE points at it — ecosystem.config.cjs sets
+# ENV_FILE=/root/monad-auto-restake/.env-remote in the pm2 env block.
+# Mainnet switch is at the bottom.
+
+# ── network ──────────────────────────────────────────────────────────────────
+SERVER_NETWORK=MonadTestnet
+KEEPER_NETWORK=MonadTestnet
+# MONAD_TESTNET_RPC_URL=https://testnet-rpc.monad.xyz   # already the default
+
+# ── signer ───────────────────────────────────────────────────────────────────
+# fresh throwaway TESTNET key, generated ON the VPS (`cast wallet new`), one
+# copy only — it pays vault deploys (server) and compoundFor gas (keeper).
+# Fund it at https://faucet.monad.xyz (~1 claim/12h), verify with:
+#   cast balance 0x<addr> --rpc-url https://testnet-rpc.monad.xyz
+ADMIN_PRIVATE_KEY=0x…
+
+# ── server (scripts/backend/server-elysia.ts) ────────────────────────────────
+SERVER_PORT=8790
+SERVER_STATIC_DIR=/root/monad-auto-restake-ui-dist    # deploy-ui.sh rsync target
+# faucet is disabled on testnet by design (official faucet) — FAUCET_* ignored
+RATE_LIMIT_MAX=300                    # per-IP requests per window — raise for a
+                                      # demo room behind one NAT
+RATE_LIMIT_WINDOW_SEC=60
+# SERVER_RPC_PROXY_URL defaults to the testnet RPC (the /rpc endpoint's upstream)
+
+# ── keeper (scripts/backend/keeper/keeper.ts) ────────────────────────────────
+KEEPER_INTERVAL_MS=10000
+# optional knobs: KEEPER_MAX_COMPOUNDS / KEEPER_RESERVE_MON / KEEPER_MARGIN_BLOCKS /
+# KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY — see keeper.ts header
+
+# ── mainnet (later) ──────────────────────────────────────────────────────────
+# SERVER_NETWORK=Monad
+# KEEPER_NETWORK=Monad
+# MONAD_RPC_URL=https://rpc.monad.xyz
+# ADMIN_PRIVATE_KEY → replace with a keystore (ADMIN_KEYSTORE + password file)
+# or `forge script --ledger` — never a hot mainnet key on the VPS.

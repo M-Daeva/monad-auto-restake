@@ -17,7 +17,6 @@
     "app": "bun run scripts/backend/core.ts",
     "staking-demo": "bun run scripts/backend/staking-demo.ts",
     "keeper": "bun run scripts/backend/keeper/keeper.ts",
-    "server": "bun run scripts/backend/server.ts",
     "server-elysia": "bun run scripts/backend/server-elysia.ts",
     "timing-matrix": "bun run scripts/backend/keeper/timing-matrix.ts",
     "gas-measure": "bun run scripts/backend/gas-measure.ts",
