@@ -131,6 +131,8 @@ caddy run --config deploy/Caddyfile   # or /etc/caddy/Caddyfile + systemctl relo
 
 Let's Encrypt is automatic; `<hostname> → 127.0.0.1:<SERVER_PORT>` is the whole config because `/rpc` and the UI are in-server (the `deploy/Caddyfile` carries this note). No domain? Use the free IP-based hostname `<vps-ip>.nip.io` (or `.sslip.io`) — it resolves to the VPS and Let's Encrypt issues a real cert for it; bare IPs can't get certs. If issuance fails with a rate-limit error (nip.io's LE quota is shared), switch to sslip.io and reload.
 
+`deploy/Caddyfile` is a **tracked template**: substitute the real hostname only in the `/etc/caddy/Caddyfile` copy, never edit the repo file on the server — editing it there makes every future `git pull` conflict (2026-12-21).
+
 ## 8. Verification + demo prep
 
 ```bash
