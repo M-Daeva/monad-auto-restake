@@ -115,7 +115,7 @@ A hosted, non-custodial, validator-agnostic auto-compounding service modeled on 
 The keeper only compounds when **all** conditions hold — adapted from the stake-compound scaffold's validated policy design ([repo](https://git.ptcookie.net/stake-compound/)):
 
 1. **Epoch timing:** never compound inside the 5,000-round delay window or boundary block (avoids n+2 activation); target shortly before the next boundary.
-2. **Economics:** accrued rewards ≥ 10× the estimated gas cost of the compound transaction.
+2. **Minimum stake:** active stake ≥ 5 MON (the service floor; below the precompile's 1 gwei dust the call would revert, so that is guarded too — profitability is deliberately *not* a gate, the validator controls cost by whom they fund).
 3. **Gas reserve:** the transaction's max fee must not violate the keeper's own reserve balance.
 4. **In-flight check:** no prior pending compound for the same (delegator, validator) pair.
 5. **Min interval:** respect a per-user minimum compounding interval (default: one per epoch).
@@ -124,7 +124,7 @@ The keeper only compounds when **all** conditions hold — adapted from the stak
 ### 3.4 Keeper economics
 
 - Per-epoch yield ≈ 900,000 MON (18 MON/block × 50,000 blocks) ÷ total stake. At ~22.3B staked: **~0.004%/epoch**.
-- Compound costs 289,325 gas. At 1 gwei (baseline assumption; Monad gas prices fluctuate), that is ~0.00029 MON → break-even for every-epoch compounding ≈ **7–8k MON staked** (≈70–80k MON at 10 gwei). Below that, gate #2 naturally reduces frequency.
+- Compound costs 289,325 gas. At 1 gwei (baseline assumption; Monad gas prices fluctuate), that is ~0.00029 MON → break-even for every-epoch compounding ≈ **7–8k MON staked** (≈70–80k MON at 10 gwei). Below that, manual compounding is a net loss for the delegator — Auto-Restake compounds them anyway, sponsored by the validator (the keeper's floor is 5 MON; profitability is deliberately not a gate, D16).
 - **Validator-funded model:** a validator subsidizing compounding for one delegator pays on the order of **0.6 MON/year** (2,086 txs × 289,325 gas × 1 gwei) — negligible against the delegation it retains. Validators opt in per-delegator or per-address-list, mirroring REStake's operator-funded design. This makes "auto-compounding included" a concrete, funded retention feature rather than a promise.
 
 ### 3.5 Security model
@@ -151,7 +151,7 @@ The keeper only compounds when **all** conditions hold — adapted from the stak
 | No token/depeg risk | ✅ | ❌ | ⚠️ | ✅ | ✅ |
 | Optimizes gas & epoch timing | ❌ | n/a | n/a | ✅ | ✅ |
 | Hosted, no infrastructure | n/a | ✅ | ✅ | ❌ | ✅ |
-| Works for small stakers | ❌ (gas eats yield) | ✅ | ✅ | ⚠️ | ✅ (frequency-gated) |
+| Works for small stakers | ❌ (gas eats yield) | ✅ | ✅ | ⚠️ | ✅ (≥ 5 MON, validator-funded) |
 | On-chain attack surface | none | **large** (audited pools still ship bugs) | **large** (all funds) | none (own keys) | **minimal** (one-call contract) |
 | Business model for validators | retention feature, manual | ✗ ineligible for VDP teams | ✗ | — | **funded retention tool + VDP contribution** |
 

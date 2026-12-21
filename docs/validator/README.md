@@ -106,7 +106,7 @@ Every enrolled position with ≥ 5 MON stake compounds every epoch (or its chose
 |---|---|---|
 | Smart-contract risk | The on-chain surface is intentionally tiny: one permissionless entry point, one external call target (the staking precompile), owner-only value exit, immutable, no upgrade path. | Audit before mainnet (§4); testnet staging first; the vault holds only the owner's own stake, so blast radius is one delegator, not a pool. |
 | Keeper liveness / single operator today | V1 runs one keeper from the service operator; if it goes down, rewards simply stop compounding — no loss, no lock. | The design is permissionless: any keeper can take over; open keeper network and multi-keeper funding are on the roadmap. |
-| Keeper misbehavior | No theft vector exists (the keeper can only call `compoundFor`). Worst case: a compound at a suboptimal time or wasted gas. | Timing gate + economics gate + interval gate bound both; compounding is idempotent and monotonic. |
+| Keeper misbehavior | No theft vector exists (the keeper can only call `compoundFor`). Worst case: a compound at a suboptimal time or wasted gas. | Timing gate + interval gate + dust guard bound both; compounding is idempotent and monotonic. |
 | Timing assumption drift across node builds | The n+1/n+2 semantics were measured 6/6 on solonet; the testnet build may differ. | Re-verified against the testnet build during staging (§4) — this is one of the explicit staging tasks. |
 | Delegator migration friction | An existing EOA delegation can't be handed to the vault in place; the delegator moves stake once (undelegate → wait → withdraw → delegate through the vault). | No loss during the move: a withdrawal request keeps earning rewards until withdrawn (verified on solonet — unlike Cosmos unbonding). New delegators stake through the vault from day one. |
 | Gas price spikes | Compounding gets expensive for the validator (who funds gas). | The reserve gate pauses compounding when the keeper balance runs low; no loss, just a pause. |
@@ -116,7 +116,7 @@ Every enrolled position with ≥ 5 MON stake compounds every epoch (or its chose
 ## 7. Where we are
 
 - ✅ **Localnet:** contract, keeper, backend, UI — all implemented and verified against a real Monad node (chain id 20143).
-- 🔵 **Testnet staging (now):** first external test on the collaborating validator **cortex-validator-testnet (ID 282)**. The validator is registered in the staking precompile (2026-12-21 — note its staking auth address `0xAcA6…` differs from the MonadVision listing key; `../deployment.md` §11 explains).
+- 🔵 **Testnet staging (now):** first external test on the collaborating validator **cortex-validator-testnet (ID 282)**. The validator is registered in the staking precompile (2026-12-21 — note its staking auth address `0xAcA6…` differs from the MonadVision listing key; `../deployment.md` §11 explains). First vault live via the UI (2026-12-21): `0x3D51…` deployed, 7 MON delegated to 282 (activates epoch 1803), auto-restake enabled — the `../deployment.md` §12 checklist tracks the rest.
 - ⬜ Audit → private beta on the operator's own validator → public launch → on-chain funding (V2).
 
 ## 8. Further reading
