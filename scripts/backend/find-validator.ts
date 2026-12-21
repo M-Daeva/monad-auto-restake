@@ -1,8 +1,13 @@
 // scripts/backend/find-validator.ts — look up a validator's numeric ID by its
 // EVM (auth) address on the staking precompile.
 //
-//   bun run find-validator 0xB906428D4Bd932C582A75b43B69AA4e8D12BE22A
+//   bun run find-validator 0xAcA6453FD9B6f092A9465774B0bF7253395eFD42
 //   FIND_NETWORK=MonadLocalnet bun run find-validator 0x…
+//
+// Search by the staking AUTH address — it can differ from the MonadVision
+// listing key. Testnet staging validator cortex-validator-testnet (ID 282):
+// MonadVision key 0xB906…, auth address 0xAcA6… (found via the latter,
+// 2026-12-21). Searching the listing key prints "not registered".
 //
 // Read-only (no signer needed). Two passes:
 //   1. the EXECUTION validator set (getExecutionValidatorSet + getValidator)

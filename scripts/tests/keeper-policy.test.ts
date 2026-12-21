@@ -1,7 +1,20 @@
 // keeper-policy.test.ts — the "keeper sim" from docs/autocompound-spec.md §9:
 // replay recorded snapshots against the policy gates. Pure functions, no chain.
 import { describe, expect, it } from "vitest";
-import { decide, type EpochInfo, type Economics, type PairState } from "../backend/keeper/policy";
+import { parseEther } from "viem";
+import {
+  decide as decideImpl,
+  DEFAULT_POLICY,
+  type EpochInfo,
+  type Economics,
+  type PairState,
+  type PolicyConfig,
+} from "../backend/keeper/policy";
+
+// Test policy with a tiny min-stake so the gate suites don't need 5-MON-sized
+// fixtures; the gate itself is exercised directly in its own cases below.
+const testPolicy: PolicyConfig = { ...DEFAULT_POLICY, minStake: 10n };
+const decide = (p: PairState, e: EpochInfo, x: Economics) => decideImpl(p, e, x, testPolicy);
 
 const DELEGATOR = "0x1111111111111111111111111111111111111111";
 const VAULT = "0x2222222222222222222222222222222222222222";
@@ -144,19 +157,32 @@ describe("keeper policy gates", () => {
     ).toBe("ok");
   });
 
-  it("economics gate: rewards must cover 10× gas cost", () => {
-    // gasCost 10, multiplier 10 → threshold 100; rewards 99 < 100 → skip
-    expect(decide(pair({ unclaimedRewards: 99n }), epoch(), economics()).reason).toBe(
-      "below-economics-threshold",
-    );
-    expect(decide(pair({ unclaimedRewards: 100n }), epoch(), economics()).reason).toBe("ok");
+  it("min-stake gate: positions below the floor are skipped regardless of rewards (D16)", () => {
+    // minStake 10; stake 9 skips even with huge rewards, stake 10 compounds
+    expect(
+      decideImpl(pair({ activeStake: 9n, unclaimedRewards: 999n }), epoch(), economics(), testPolicy)
+        .reason,
+    ).toBe("below-min-stake");
+    expect(
+      decideImpl(pair({ activeStake: 10n, unclaimedRewards: 999n }), epoch(), economics(), testPolicy)
+        .reason,
+    ).toBe("ok");
+    // profitability is NOT a gate: near-zero rewards still compound at/above the floor
+    expect(
+      decideImpl(pair({ activeStake: 10n, unclaimedRewards: 1n }), epoch(), economics(), testPolicy)
+        .reason,
+    ).toBe("ok");
   });
 
-  it("economics gate: the precompile dust floor (1 gwei) is a hard minimum", () => {
-    // gas effectively free (gasCost 0) → threshold 0, but dust 1 still applies
+  it("the production default floor is 5 MON", () => {
+    expect(DEFAULT_POLICY.minStake).toBe(parseEther("5"));
+  });
+
+  it("dust guard: rewards below the precompile dust (1 gwei) skip — a technical revert guard", () => {
+    // gas effectively free — dust alone must still gate (compound would revert)
     const cheapGas = economics({ gasCost: 0n });
     expect(decide(pair({ unclaimedRewards: 0n }), epoch(), cheapGas).reason).toBe(
-      "below-economics-threshold",
+      "below-dust",
     );
     expect(decide(pair({ unclaimedRewards: 1n }), epoch(), cheapGas).reason).toBe("ok");
   });

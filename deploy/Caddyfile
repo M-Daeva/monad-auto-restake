@@ -7,6 +7,10 @@
 # it instead of running a second instance:
 #   cp deploy/Caddyfile /etc/caddy/Caddyfile && systemctl reload caddy
 #
+# This file is a TRACKED TEMPLATE — fill in the real hostname only in the
+# /etc/caddy/Caddyfile copy. Editing this copy on the server makes every
+# future `git pull` conflict (happened once, 2026-12-21).
+#
 # No domain? <ip>.nip.io is a FREE IP-based hostname: nip.io resolves
 # <ip>.nip.io to <ip>, and Let's Encrypt issues a real cert for it (bare IPs
 # can't get certs). If issuance hits nip.io's shared rate limit, switch to

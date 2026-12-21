@@ -2,7 +2,7 @@
 
 **Component:** `AutoCompoundVault` + Keeper Network + CompoundFunding
 **Status:** Draft v1 · December 2026
-**Companion docs:** `paper.md` (problem & competitive analysis), `vdp-contribution.md` (ecosystem proposal)
+**Companion docs:** `paper.md` (problem & competitive analysis), `validator/README.md` (validator-facing summary)
 
 ---
 
@@ -155,7 +155,7 @@ Notes:
 - **No value transfer, no arbitrary call target, no delegatecall, no selfdestruct, no CREATE.** The only external call is the staking precompile, to `compound` (and precompile reads). No fallback — unknown calldata reverts; a bare `receive()` accepts plain transfers (deposits must be plain sends for any wallet). Value leaves the vault only through the owner-called `withdrawTo()`.
 - **No keeper permissioning on-chain.** Compounding is monotonic and user-beneficial; an open caller set means even a "hostile" caller can only compound the user's own rewards into the user's own stake. Worst case: suboptimal epoch timing (§4.3 bounds this).
 - **Reversion is safe:** if the delegation was removed (undelegated) between keeper read and submit, the precompile reverts and the keeper skips.
-- **Dust:** rewards below 1 gwei cause a revert; keepers gate on economics before submitting (§4.2), so users are never charged for pointless calls.
+- **Dust:** rewards below 1 gwei cause a revert; keepers gate on the dust floor before submitting (§4.1 gate 2), so users are never charged for pointless calls.
 
 ### 3.5 Security invariants
 
@@ -182,9 +182,12 @@ for each (vault, validatorId) in funded enrollment set:
       read precompile getEpoch() → in_delay_period?
       if in_delay_period or past target window: skip          # avoids n+2 activation
       target window: [boundary_block − MARGIN, boundary_block)
-   2. ECONOMICS GATE
-      read getDelegator() → accrued rewards
-      if rewards < max(10 × estimated_gas_cost, 1 gwei): skip
+   2. MIN-STAKE GATE
+      read getDelegator() → active stake
+      if active stake < 5 MON: skip          # the service floor (configurable)
+      if accrued rewards < 1 gwei: skip      # dust: the precompile reverts below it
+      (profitability is deliberately NOT a gate — D16: the validator controls
+       cost via funding/enrollment, the keeper never decides it)
    3. GAS RESERVE GATE
       if max_fee would violate keeper's own reserve balance: skip
    4. IN-FLIGHT GATE
@@ -193,7 +196,8 @@ for each (vault, validatorId) in funded enrollment set:
       min_interval = max(1 epoch, user's restakeIntervalSeconds × measured block cadence)
       (default when unset: 1 epoch; a user-set interval REPLACES the per-epoch
       rule — sub-epoch intervals compound multiple times per epoch, long
-      intervals skip epochs; the economics gate still bounds waste)
+      intervals skip epochs; the dust guard still prevents guaranteed reverts,
+      and the validator bounds cost via funding, gate 6)
       if time since last successful compound < min_interval: skip
    6. FUNDING GATE
       if validator has no active funding authorization for this delegator: skip
@@ -219,7 +223,7 @@ Plus the on-chain safety gates: vault deployed (code non-empty — a call to a c
 | Misbehavior | Bound |
 |---|---|
 | Compound at suboptimal time (e.g., just after boundary) | One extra epoch of delay on that compounding event; no loss of principal or accrued rewards. |
-| Compound too frequently | Wasted gas; gate 5 + economics gate prevent; user loses nothing (rewards simply move into stake). |
+| Compound too frequently | Wasted gas; gate 5 + the dust guard prevent pointless submissions and validator funding caps the exposure; user loses nothing (rewards simply move into stake). |
 | Keeper offline | User's rewards simply stop compounding; another keeper can take over (open network). |
 | Malicious funding claims | Bounded by validator deposits (§5); validators cap exposure and can withdraw. |
 
@@ -281,7 +285,7 @@ The precompile resolves delegators by `msg.sender`, so an existing EOA delegatio
 | Case | Behavior |
 |---|---|
 | User undelegates all MON | `compoundFor` reverts; keeper drops the pair. |
-| Rewards below dust (1 gwei) | Precompile reverts; economics gate prevents submission. |
+| Rewards below dust (1 gwei) | Precompile reverts; the dust guard prevents submission. |
 | Validator leaves active set | Delegator account still exists; compounding remains valid. No in-protocol slashing today ([docs](https://docs.monad.xyz/monad-arch/consensus/staking)) — policy unchanged. |
 | Boundary-block race (tx lands in boundary block) | Compound activates n+2, not n+1. Margin M in gate 1 makes this rare; consequence bounded to one epoch of delay. |
 | Reorg / uncle | Monad finality is ~1s; keeper awaits N confirmations before recording. |
@@ -289,7 +293,7 @@ The precompile resolves delegators by `msg.sender`, so an existing EOA delegatio
 | Multiple keepers submit concurrently | One succeeds; others revert or compound zero; harmless (INV-5). |
 | Vault not yet deployed but enrolled | Keeper's deployed-check skips; nothing is submitted to a codeless address. |
 | User sends plain MON to the vault | Lands via `receive()` and is withdrawable by the owner (`withdrawTo`). |
-| Gas price spike | Economics gate raises threshold; compounding pauses rather than overpaying. |
+| Gas price spike | The reserve gate pauses compounding when the keeper balance runs low; the validator tops up or reconsiders funding. |
 
 ---
 
@@ -298,7 +302,7 @@ The precompile resolves delegators by `msg.sender`, so an existing EOA delegatio
 - **Unit (Foundry, mocked precompile):** owner-only gates on config/staking/withdrawTo, permissionless compoundFor executing in the vault's context (mock resolves by `msg.sender`), deposit/receive value-in-only, no outbound value except owner withdrawTo (fuzz), precompile-false → revert, staticcall rejection. 30 tests.
 - **Localnet (Monad solonet — primary integration environment):** a complete Monad network in Docker (`~/dev/monad-solonet`, controlled by `scripts/localnet.sh`), running the same node software as testnet/mainnet — so the **real staking precompile** exists locally. Forked environments **do not** work against the precompile (no code at `0x…1000` in forks) and are not used for precompile tests. All integration flows are **Node.js/TypeScript scripts** (Bun + viem, `scripts/backend/`, entry points via `package.json`): the epoch-timing matrix (`bun run timing-matrix`, verified 2026-12-16: 6/6 — `inDelay=false` at the tx → compound activates n+1, `inDelay=true` → n+2; the delay window is the ~50 rounds BEFORE each boundary), dust reverts, delegate → claim → undelegate → withdraw lifecycle (`bun run staking-demo`), the full vault round trip (`bun run vault-demo`: deploy → deposit → delegate → keeper compound → pause/resume → undelegate → withdraw → withdrawTo, verified against the real precompile + a live keeper compound of a vault pair). Localnet properties: chain id **20143**, 10 pre-funded dev accounts (100 MON each, `test test … junk` mnemonic), unlimited MON / effectively free gas, one auto-registered validator (id 1), epoch ~10,000 blocks (~1h) by default — the demo scripts poll epoch boundaries, so long waits are normal on a fresh chain. State control: `scripts/localnet.sh start|pause|stop` (pause = stop block production, state preserved; stop = reset to genesis). **Delayed execution:** the txpool validates a sender's balance against the state from `EXECUTION_DELAY` (3) blocks back, so transactions from a freshly funded account are dropped with "Signer had insufficient balance" until the funding has aged ~4 blocks — scripts wait via `waitForBalanceVisibility` after funding an account (and the fixed-gas precompile retry must not hardcode a fee cap below the node's base fee).
 - **Testnet (Monad testnet — final staging):** the same TS scripts re-run against `MONAD_TESTNET_RPC_URL` with a real keystore signer (§7 flow unchanged) before anything touches mainnet; verifies real-world fees, finality, and wallet support. Also re-verify the `inDelay` semantics on the testnet build (solonet measurements may differ from mainnet's; probe first).
-- **Keeper sim:** replay recorded epoch data against policy gates; property: gates never submit inside the delay window; economics gate respects dust and 10× gas rule. 21 vitest cases.
+- **Keeper sim:** replay recorded epoch data against policy gates; property: gates never submit inside the delay window; min-stake + dust gates hold (profitability is deliberately not a gate, D16). 19 vitest cases.
 - **Funding:** signature replay, nonce reuse, capped withdrawal, deposit insufficiency.
 
 ## 10. Audit Scope

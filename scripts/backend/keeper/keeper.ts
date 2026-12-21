@@ -16,6 +16,8 @@
 //   KEEPER_INTERVAL_MS      poll interval (default 10_000)
 //   KEEPER_MAX_COMPOUNDS    exit after N successful compounds (default 0 = unlimited)
 //   KEEPER_RESERVE_MON      never spend the keeper below this balance (default 1)
+//   KEEPER_MIN_STAKE_MON    minimum active stake to compound (default 5; D16 — the
+//                           economics gate was removed, profitability is not a gate)
 //   KEEPER_MARGIN_BLOCKS    don't submit closer than this to the boundary (default 5)
 //   KEEPER_COMPOUND_GAS     gas limit for compoundFor (default 600_000; measured
 //                           559,047 on solonet: precompile compound + vault wrapper)
@@ -65,6 +67,7 @@ const STATE_PATH = process.env.KEEPER_STATE ?? DEFAULT_STATE;
 const INTERVAL_MS = Number(process.env.KEEPER_INTERVAL_MS ?? 10_000);
 const MAX_COMPOUNDS = Number(process.env.KEEPER_MAX_COMPOUNDS ?? 0);
 const RESERVE = parseEther(process.env.KEEPER_RESERVE_MON ?? "1");
+const MIN_STAKE = parseEther(process.env.KEEPER_MIN_STAKE_MON ?? "5");
 const MARGIN_BLOCKS = Number(process.env.KEEPER_MARGIN_BLOCKS ?? DEFAULT_POLICY.marginBlocks);
 const COMPOUND_GAS = BigInt(process.env.KEEPER_COMPOUND_GAS ?? 600_000);
 
@@ -321,7 +324,7 @@ async function main() {
         dust: 1_000_000_000n, // 1 gwei
         keeperBalance,
         reserve: RESERVE,
-      }, { ...DEFAULT_POLICY, marginBlocks: MARGIN_BLOCKS });
+      }, { ...DEFAULT_POLICY, marginBlocks: MARGIN_BLOCKS, minStake: MIN_STAKE });
 
       if (decision.action === "skip") {
         l(`skip ${key.slice(0, 12)}…: ${decision.reason}` +
