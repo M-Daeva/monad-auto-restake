@@ -270,7 +270,7 @@ contract CompoundFunding {
 1. Connect wallet (Rabby, MetaMask — any wallet).
 2. **Deploy** the user's vault: the UI backend sends the CREATE2 factory tx (admin pays gas; idempotent). The address is shown and is the same on every chain.
 3. **Delegate through the vault:** `vault.delegate{value}(validatorId)` — one wallet tx; the MON flows wallet → vault → staking.
-4. **Enable:** `vault.configure(true, periodSeconds)` — one wallet tx; the keeper enrollment is synced (backend `POST /enrollment` with the vault).
+4. **Enable:** `vault.configure(true, periodSeconds)` — one wallet tx; the keeper enrollment is synced (backend `POST /enrollment` with the vault, authorized by the delegator's EIP-712 signature over the exact pair — the wallet itself is the enrollment permission, no API keys).
 5. Done. Keeper compounds the vault's rewards; the dashboard shows vault stake/balance and compounding history.
 6. **Pause/resume/period:** plain vault txs. **Unstake:** `undelegate` → wait the withdrawal delay → `withdraw` (MON lands in the vault) → `withdrawTo` (back to the wallet). All owner-only.
 

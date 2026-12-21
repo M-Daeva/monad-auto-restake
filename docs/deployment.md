@@ -121,7 +121,9 @@ pm2 logs restake-server
 | `restake-server` | `bun run server-elysia` | API + `/rpc` + static UI + swagger at `/swagger`; faucet disabled on testnet by design |
 | `restake-keeper` | `bun run keeper` | `KEEPER_NETWORK=MonadTestnet`; epoch geometry (50,000 blocks) built in |
 
-The server and keeper share `scripts/backend/keeper-enrollment.json` (and `keeper-state.json`) — run both from the repo root so the default paths line up.
+The server and keeper share `scripts/backend/keeper-enrollment.json` (and `keeper-state.json`) — run both from the repo root so the default paths line up. More than one keeper (sharding / failover): §13.
+
+Enrollment mutations (`POST`/`DELETE /enrollment`) require the **delegator's EIP-712 signature** over the exact op + pair — the vault owner's wallet is the enrollment permission (see the `server-elysia.ts` header). The signature is checked before anything is written.
 
 ## 7. TLS (Caddy)
 
@@ -226,7 +228,8 @@ The repo's demo scripts run the complete staking lifecycle against the real chai
    ```bash
    VALIDATOR_ID=282 VAULT_KEEP_DELEGATED=1 bun run vault-demo
    # copy the printed enrollment entry into scripts/backend/keeper-enrollment.json
-   # (or POST it to the backend: {"delegator": "0x…", "vault": "0x…", "validatorId": 282})
+   # (ssh edit — POST /enrollment needs the delegator's EIP-712 signature, which a
+   # demo script can't produce; the UI enable flow signs it)
    ```
 
 5. **Watch the keeper compound it.** The keeper log shows the gate decisions per pair and the compound confirmation (`✓ compounded … FEE-CLAIM …`). On testnet the keeper compounds any enrolled position with ≥ 5 MON active stake (`KEEPER_MIN_STAKE_MON`, D16) outside the delay window — use `VAULT_STAKE_MON=5` or more so the pair also passes the VPS keeper's min-stake gate.
@@ -266,3 +269,41 @@ Target: **cortex-validator-testnet, ID 282** on Monad testnet — MonadVision li
 - [ ] Unstake round trip from the UI (undelegate → wait → withdraw → withdrawTo) with the delegator's own wallet
 
 **Backups:** `keeper-enrollment.json`, `keeper-state.json`, the admin key (off the server), and the keeper logs (funding statements).
+
+## 13. Running more than one keeper (sharding / failover)
+
+One keeper instance = one process + one pair of JSON files (`KEEPER_ENROLLMENT` / `KEEPER_STATE`). Everything else — the signer key, the policy knobs — is per-process env, so "more keepers" is just more pm2 entries, not new code. Two patterns:
+
+**Failover (HA).** A second keeper pointed at the SAME enrollment file but its OWN state file, kept stopped (`pm2 stop restake-keeper-2`). Start it when the primary dies and it takes over within one poll interval. The "already compounded this epoch" gate is per-state-file, so a fresh failover keeper may compound pairs the primary already did this epoch: harmless (the second call reverts or compounds zero — spec §8) but wasteful for that one epoch.
+
+**Sharding (throughput).** One keeper compounds pairs sequentially, so a large enrollment set justifies splitting: N keepers, each with its own enrollment + state files, pairs partitioned across them. Partition by validator — one validator's pairs stay together, and the `FEE-CLAIM` lines per shard file are per-validator billing statements. The server writes only its own `KEEPER_ENROLLMENT` file, so shard files are split from it:
+
+```bash
+jq '{pairs: [.pairs[] | select(.validatorId == 282)]}' keeper-enrollment.json > keeper-enrollment-282.json
+```
+
+New enrollments must be re-partitioned — a cron one-liner on the VPS is enough (the keeper live-reloads its file every loop).
+
+**Never run two keepers over the SAME pairs concurrently** — each sees "not compounded this epoch" from its own state file, both submit, the loser burns gas (harmless on-chain — spec §8 INV-5 — one succeeds). Overlap is only the designed failover pattern, above.
+
+**Per-instance wallets:** the keeper signs with the ADMIN key (`loadAdminSigner`). The same key across instances works, but separate keys per instance keep gas balances and nonce management independent — `compoundFor` is permissionless, any funded key works. Give each keeper pm2 app its own `ENV_FILE` (e.g. `.env-keeper2` with its own `ADMIN_PRIVATE_KEY`), funded from the faucet.
+
+pm2 example — append to `ecosystem.config.cjs`:
+
+```js
+{
+  name: "restake-keeper-2",
+  script: "bun",
+  args: "run keeper",
+  cwd: "/root/monad-auto-restake",
+  autorestart: true,
+  restart_delay: 5000,
+  env: {
+    ENV_FILE: "/root/monad-auto-restake/.env-keeper2",
+    KEEPER_ENROLLMENT: "/root/monad-auto-restake/scripts/backend/keeper-enrollment-2.json",
+    KEEPER_STATE: "/root/monad-auto-restake/scripts/backend/keeper-state-2.json",
+  },
+},
+```
+
+then `pm2 startOrReload ecosystem.config.cjs && pm2 save`. (`KEEPER_*` set in the pm2 env block beats the dotenv file — dotenv never overrides already-set vars.)
