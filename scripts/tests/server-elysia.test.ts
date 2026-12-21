@@ -3,15 +3,38 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Address } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { Network, type Provider, type TxSigner } from "../common";
-import { buildApp, type App } from "../backend/server-elysia";
+import {
+  buildApp,
+  ENROLLMENT_DOMAIN,
+  ENROLLMENT_TYPES,
+  type App,
+  type EnrollmentOp,
+} from "../backend/server-elysia";
 import { deriveVaultAddress } from "../backend/vault-address";
 
 const KEEPER = "0x1111111111111111111111111111111111111111" as Address;
-const USER = "0x2222222222222222222222222222222222222222" as Address;
+// the delegator in the tests is a real key so enrollment sigs can be produced
+const USER_ACCOUNT = privateKeyToAccount(("0x" + "42".repeat(32)) as `0x${string}`);
+const USER = USER_ACCOUNT.address;
 const RPC_URL = "http://rpc.local";
 const CHAIN_ID = 20143; // Monad solonet
 const GEOMETRY = { length: 100, delay: 50 };
+
+/** The delegator signs the exact enrollment op + pair (server-side shape). */
+async function signEnrollment(
+  op: EnrollmentOp,
+  body: { delegator: Address; vault: Address; validatorId: number },
+  chainId: number = CHAIN_ID,
+) {
+  return USER_ACCOUNT.signTypedData({
+    domain: { ...ENROLLMENT_DOMAIN, chainId },
+    types: ENROLLMENT_TYPES,
+    primaryType: "Enrollment",
+    message: { op, ...body, validatorId: BigInt(body.validatorId) },
+  });
+}
 
 /** Chain-touching client stub — enough for /info and vaultStatus reads. */
 const fakeProvider = {
@@ -101,38 +124,108 @@ describe("server-elysia", () => {
 
   it("enrollment: add is idempotent, requires the canonical vault, and remove empties", async () => {
     const canonical = deriveVaultAddress(USER);
-    const body = { delegator: USER, vault: canonical, validatorId: 1 };
+    const signed = async (op: EnrollmentOp) => ({
+      delegator: USER,
+      vault: canonical,
+      validatorId: 1,
+      sig: await signEnrollment(op, { delegator: USER, vault: canonical, validatorId: 1 }),
+    });
 
-    const added = await app.handle(request("POST", "/enrollment", body));
+    const added = await app.handle(request("POST", "/enrollment", await signed("add")));
     expect(added.status).toBe(200);
     expect((await added.json()).pairs).toHaveLength(1);
     expect(existsSync(enrollmentPath)).toBe(true);
     expect(readFileSync(enrollmentPath, "utf8")).toContain("server-elysia.ts");
 
     // same pair again → no duplicate
-    const again = await app.handle(request("POST", "/enrollment", body));
+    const again = await app.handle(request("POST", "/enrollment", await signed("add")));
     expect(again.status).toBe(200);
     expect((await again.json()).pairs).toHaveLength(1);
 
     // a vault that is not the derived one → 400, nothing written
     const wrong = await app.handle(
-      request("POST", "/enrollment", { ...body, vault: KEEPER }),
+      request("POST", "/enrollment", { ...(await signed("add")), vault: KEEPER }),
     );
     expect(wrong.status).toBe(400);
     expect((await wrong.json()).error).toContain("canonical");
     expect((await app.handle(request("GET", "/enrollment")).then((r) => r.json())).pairs).toHaveLength(1);
 
-    const removed = await app.handle(request("DELETE", "/enrollment", body));
+    const removed = await app.handle(request("DELETE", "/enrollment", await signed("remove")));
     expect(removed.status).toBe(200);
     expect((await removed.json()).pairs).toHaveLength(0);
   });
 
-  it("POST /enrollment rejects a non-integer validatorId", async () => {
+  it("POST /enrollment without a signature is rejected by the body schema", async () => {
     const res = await app.handle(
       request("POST", "/enrollment", {
         delegator: USER,
         vault: deriveVaultAddress(USER),
+        validatorId: 1,
+      }),
+    );
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBeTruthy();
+  });
+
+  it("POST /enrollment rejects a signature by a stranger (401)", async () => {
+    const canonical = deriveVaultAddress(USER);
+    const stranger = privateKeyToAccount(("0x" + "43".repeat(32)) as `0x${string}`);
+    const res = await app.handle(
+      request("POST", "/enrollment", {
+        delegator: USER,
+        vault: canonical,
+        validatorId: 1,
+        sig: await stranger.signTypedData({
+          domain: { ...ENROLLMENT_DOMAIN, chainId: CHAIN_ID },
+          types: ENROLLMENT_TYPES,
+          primaryType: "Enrollment",
+          message: { op: "add", delegator: USER, vault: canonical, validatorId: 1n },
+        }),
+      }),
+    );
+    expect(res.status).toBe(401);
+    expect((await res.json()).error).toContain("signature");
+    expect((await app.handle(request("GET", "/enrollment")).then((r) => r.json())).pairs).toHaveLength(0);
+  });
+
+  it("POST /enrollment rejects a signature over op remove (401)", async () => {
+    const canonical = deriveVaultAddress(USER);
+    const res = await app.handle(
+      request("POST", "/enrollment", {
+        delegator: USER,
+        vault: canonical,
+        validatorId: 1,
+        sig: await signEnrollment("remove", { delegator: USER, vault: canonical, validatorId: 1 }),
+      }),
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it("POST /enrollment rejects a signature made for another chain (401)", async () => {
+    const canonical = deriveVaultAddress(USER);
+    const res = await app.handle(
+      request("POST", "/enrollment", {
+        delegator: USER,
+        vault: canonical,
+        validatorId: 1,
+        sig: await signEnrollment(
+          "add",
+          { delegator: USER, vault: canonical, validatorId: 1 },
+          CHAIN_ID + 1,
+        ),
+      }),
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it("POST /enrollment rejects a non-integer validatorId", async () => {
+    const canonical = deriveVaultAddress(USER);
+    const res = await app.handle(
+      request("POST", "/enrollment", {
+        delegator: USER,
+        vault: canonical,
         validatorId: 1.5,
+        sig: await signEnrollment("add", { delegator: USER, vault: canonical, validatorId: 1 }),
       }),
     );
     expect(res.status).toBe(400);
