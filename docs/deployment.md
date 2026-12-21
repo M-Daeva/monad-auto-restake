@@ -125,9 +125,24 @@ The server and keeper share `scripts/backend/keeper-enrollment.json` (and `keepe
 
 ## 7. TLS (Caddy)
 
+Install the apt package first — it creates `/etc/caddy/Caddyfile`, the `caddy` system user and the systemd unit (there is no install step elsewhere in this doc):
+
 ```bash
-caddy run --config deploy/Caddyfile   # or /etc/caddy/Caddyfile + systemctl reload caddy
+apt install -y debian-keyring debian-archive-keyring apt-transport-https curl
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian/deb-any-version.list' -o /etc/apt/sources.list.d/caddy-stable.list
+apt update && apt install -y caddy
 ```
+
+Then adopt the template (from the repo root) and reload:
+
+```bash
+cp deploy/Caddyfile /etc/caddy/Caddyfile
+sed -i 's/<ip>\.nip\.io/<vps-ip>.nip.io/' /etc/caddy/Caddyfile   # your real IP (or .sslip.io)
+systemctl reload caddy
+```
+
+(Without the apt package — e.g. a standalone binary — `caddy run --config deploy/Caddyfile` works but there is no systemd service, so no reload/boot-start.)
 
 Let's Encrypt is automatic; `<hostname> → 127.0.0.1:<SERVER_PORT>` is the whole config because `/rpc` and the UI are in-server (the `deploy/Caddyfile` carries this note). No domain? Use the free IP-based hostname `<vps-ip>.nip.io` (or `.sslip.io`) — it resolves to the VPS and Let's Encrypt issues a real cert for it; bare IPs can't get certs. If issuance fails with a rate-limit error (nip.io's LE quota is shared), switch to sslip.io and reload.
 
