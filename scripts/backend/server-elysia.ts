@@ -13,8 +13,11 @@
 //   GET    /vault/address       ?owner=0x… → the owner's per-user vault
 //   POST   /vault/deploy        { "owner": "0x…" } → deploy via CREATE2 factory
 //   GET    /enrollment          the keeper's enrollment set (pairs)
-//   POST   /enrollment          { delegator, vault, validatorId } — add a pair
-//   DELETE /enrollment          same body — remove the pair
+//   POST   /enrollment          { delegator, vault, validatorId, sig } — add a
+//                               pair; sig = the DELEGATOR's EIP-712 signature
+//                               over { op:"add", delegator, vault, validatorId }
+//                               (the wallet signature is the enrollment auth)
+//   DELETE /enrollment          same body, op:"remove" — remove the pair
 //   POST   /rpc                 JSON-RPC proxy to the chain (VPS deployments)
 //   GET    /swagger             interactive API docs
 //   GET    *                    static UI (SERVER_STATIC_DIR, SPA fallback)
@@ -46,6 +49,7 @@ import {
   getAddress,
   isAddress,
   parseEther,
+  recoverTypedDataAddress,
   type Address,
 } from "viem";
 import {
@@ -119,6 +123,31 @@ function makeMutex() {
 }
 
 // ── enrollment ───────────────────────────────────────────────────────────────
+//
+// Mutations are authorized by the DELEGATOR's wallet signature (EIP-712): the
+// vault owner signs the exact op + pair they submit, and the server recovers
+// the signer — the wallet itself is the enrollment permission (no API keys,
+// no admin ssh). The chain id in the domain blocks cross-chain replay; add and
+// remove are idempotent, so replays are harmless.
+//
+// MUST stay in sync with the UI repo (src/vaultFlow.ts) — same sync contract
+// as abis.ts.
+
+export const ENROLLMENT_DOMAIN = {
+  name: "Monad Auto-Restake",
+  version: "1",
+} as const;
+
+export const ENROLLMENT_TYPES = {
+  Enrollment: [
+    { name: "op", type: "string" },
+    { name: "delegator", type: "address" },
+    { name: "vault", type: "address" },
+    { name: "validatorId", type: "uint64" },
+  ],
+} as const;
+
+export type EnrollmentOp = "add" | "remove";
 
 interface Enrollment {
   /** delegator = the user's EOA (owner; display + fee-claim only).
@@ -249,7 +278,12 @@ export function buildApp({
     delegator: addressSchema,
     vault: addressSchema,
     validatorId: t.Number({ minimum: 0, multipleOf: 1 }),
+    // 65-byte EIP-712 signature (64-byte EIP-2098 accepted too)
+    sig: t.String({ pattern: "^0x[0-9a-fA-F]{128,130}$" }),
   });
+
+  /** Per-app EIP-712 domain: the chain id binds signatures to this network. */
+  const enrollmentDomain = { ...ENROLLMENT_DOMAIN, chainId } as const;
 
   const app = new Elysia()
     .use(
@@ -486,10 +520,11 @@ export function buildApp({
       return { error: "not found" };
     });
 
-  /** shared POST/DELETE enrollment logic (vault must be the canonical pair) */
-  function mutateEnrollment(
-    op: "add" | "remove",
-    body: { delegator: string; vault: string; validatorId: number },
+  /** shared POST/DELETE enrollment logic (vault must be the canonical pair,
+   * and the delegator must have signed the exact op + pair) */
+  async function mutateEnrollment(
+    op: EnrollmentOp,
+    body: { delegator: string; vault: string; validatorId: number; sig: string },
     set: { status?: number | string },
   ) {
     const delegator = getAddress(body.delegator);
@@ -505,6 +540,32 @@ export function buildApp({
       set.status = 400;
       return {
         error: `vault ${body.vault} is not the canonical vault for delegator ${delegator} (derived: ${derived})`,
+      };
+    }
+
+    // the delegator's wallet signature over { op, delegator, vault, validatorId }
+    // on THIS chain is the enrollment permission — recover and compare
+    let recovered: Address;
+    try {
+      recovered = await recoverTypedDataAddress({
+        domain: enrollmentDomain,
+        types: ENROLLMENT_TYPES,
+        primaryType: "Enrollment",
+        message: {
+          op,
+          delegator,
+          vault,
+          validatorId: BigInt(body.validatorId),
+        } as const,
+        signature: body.sig as `0x${string}`,
+      });
+    } catch {
+      recovered = "0x0000000000000000000000000000000000000000";
+    }
+    if (recovered.toLowerCase() !== delegator.toLowerCase()) {
+      set.status = 401;
+      return {
+        error: `enrollment signature invalid — the delegator's wallet must sign this ${op} request (EIP-712)`,
       };
     }
     const samePair = (p: Enrollment["pairs"][number]) =>
