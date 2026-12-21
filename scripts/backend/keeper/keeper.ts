@@ -337,7 +337,7 @@ async function main() {
       l(`▶ compound ${key.slice(0, 12)}… (unclaimed ${formatEther(pair.unclaimedRewards)} MON, gasCost ~${formatEther(gasCost)} MON)`);
       try {
         // no fixed gas: the pipeline estimates (tighter limit; Monad charges the LIMIT).
-        // COMPOUND_GAS is only the economics-gate bound above.
+        // COMPOUND_GAS feeds the reserve gate + the gasCost log line above.
         const receipt = await handleTx(
           provider,
           {
