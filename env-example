@@ -21,9 +21,11 @@ SERVER_STATIC_DIR="../monad-auto-restake-ui/dist"
 # FAUCET_ENABLED=1                      # default: on for MonadLocalnet
 # FAUCET_AMOUNT_MON=30
 # FAUCET_COOLDOWN_SEC=60
-# RATE_LIMIT_MAX=300                    # per-IP requests per window
+# RATE_LIMIT_MAX=300                    # per-IP API requests per window
 # RATE_LIMIT_WINDOW_SEC=60
-# SERVER_RPC_PROXY_URL=http://127.0.0.1:48080   # default: this network's RPC
+# RPC_RATE_LIMIT_MAX=1000               # per-IP /rpc requests per window (separate budget)
+# SERVER_RPC_PROXY_URLS=http://127.0.0.1:48080  # default: this network's RPC
+#                                        # comma-separated → failover order
 
 # ── keeper (scripts/backend/keeper/keeper.ts) ────────────────────────────────
 KEEPER_NETWORK=MonadLocalnet

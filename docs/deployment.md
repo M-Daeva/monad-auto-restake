@@ -96,7 +96,7 @@ The one key is everything: the server pays vault-deploy gas, the keeper pays `co
 
 ## 5. UI: build once, host anywhere
 
-The build is **origin-agnostic**: `VITE_BACKEND_URL=""` (empty → `fetch("/…")` resolves to the page origin — the `??` default in `networks.ts` only fires on *undefined*, not empty) and `VITE_MONAD_TESTNET_RPC="/rpc"` (chain reads + wallet RPC go through the server's proxy). The resulting `dist/` contains no hostname, so the same build works behind any domain.
+The build is **origin-agnostic**: `VITE_BACKEND_URL=""` (empty → `fetch("/…")` resolves to the page origin — the `??` default in `networks.ts` only fires on *undefined*, not empty) and `VITE_MONAD_TESTNET_RPC="/rpc"` (chain reads + wallet RPC go through the server's proxy — with the env set, the bundle dials ONLY the proxy, no public-RPC fallback from the page). The resulting `dist/` contains no hostname, so the same build works behind any domain.
 
 One command from the main repo does it all (`scripts/deploy-ui.sh`): build the UI in the sibling repo (env passed inline — no `.env` needed there), stage `dist/` into `ui-dist/` (gitignored), rsync to the VPS:
 
@@ -147,7 +147,12 @@ curl -X POST https://api.example.com/rpc -H 'content-type: application/json' \
 
 ## 9. Elysia port (`server-elysia.ts`)
 
-A drop-in port of the server with the same endpoints/shapes, plus swagger at `/swagger`, helmet, schema validation and a per-IP rate limit (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_SEC`, defaults 300 req/min — raise it for a roomful of people behind one NAT). Unit-tested with a fake provider (`scripts/tests/server-elysia.test.ts`).
+A drop-in port of the server with the same endpoints/shapes, plus swagger at `/swagger`, helmet, schema validation and per-client rate limiting. Unit-tested with a fake provider (`scripts/tests/server-elysia.test.ts`).
+
+Rate limiting, exactly:
+- Keys on **X-Forwarded-For** (Caddy sets it). Bun's `requestIP()` reports the proxy's own socket address, so without this every visitor would share ONE bucket and 429 the whole site — this was the 2026-12-20 "wallet 429 + empty validator list" outage.
+- Two budgets per client: `RATE_LIMIT_MAX` (API, default 300/min) and `RPC_RATE_LIMIT_MAX` (`/rpc`, default 1000/min — wallet traffic is bursty). Static bundle files are exempt. Clients behind one NAT still share an IP: raise the caps for a roomful.
+- `/rpc` fails over upstream on 429/5xx/401: `SERVER_RPC_PROXY_URLS` is a comma-separated list, default `<network RPC>,https://monad-testnet.drpc.org` on testnet. Real JSON-RPC errors pass through untouched.
 
 `server-elysia.ts` is the one and only backend (`server.ts` was deleted after the swap); swagger lives at `/swagger`. The pattern mirrors `~/dev/orbit-controller-elysia` (cors/swagger/helmet/rate-limit); deliberately **no prisma** — enrollment stays the JSON file the keeper reads.
 
@@ -169,3 +174,5 @@ pm2 restart restake-server restake-keeper
 - **UI changes don't touch the backend**: rebuild + rsync per §5 (`VPS_SSH=root@<ip> bash scripts/deploy-ui.sh`). The server serves the new `dist/` from disk on the next request — no restart needed.
 - Verify after a redeploy: `curl https://<hostname>/info` (network, chain id and keeper address must look right), then `pm2 logs restake-server --lines 20`.
 - **Vault deploys failing with a cryptic RPC error** (e.g. "Missing or invalid parameters.") almost always means the admin is out of MON: the public testnet RPC rejects an underfunded `sendRawTransaction` with a generic `-32000`. Check `cast balance 0x<admin> --rpc-url https://testnet-rpc.monad.xyz`, fund at faucet.monad.xyz if needed. (The current server surfaces the real reason and refuses with an actionable message when the keeper signer has < 0.2 MON.)
+- **`429` from the site's own `/rpc` + empty/truncated validator list**: the rate limiter (see §9) or an upstream throttling the VPS IP. `pm2 logs restake-server` distinguishes them — `[rpc] upstream … answered 429 — failing over` is the upstream, `{"error":"rate limit exceeded…"}` responses are the limiter. The validator list paginates 100/page, so a mid-load RPC failure truncates it and a total failure empties it.
+- **`401` / CSP warnings mentioning `testnet-rpc2.monad.xyz`**: that public endpoint is dead (401 for everyone since 2026-12-20). The UI no longer references it, but wallets ship it in their built-in chain RPC lists — remove it from Rabby's Monad Testnet RPC list and keep `https://<hostname>/rpc` (and optionally `https://testnet-rpc.monad.xyz`) as the wallet's endpoints.

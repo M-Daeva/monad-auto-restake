@@ -20,9 +20,17 @@
 //   GET    *                    static UI (SERVER_STATIC_DIR, SPA fallback)
 //
 // Env (all server.ts vars unchanged, plus):
-//   SERVER_RPC_PROXY_URL   upstream JSON-RPC for /rpc (default: the network's RPC)
-//   RATE_LIMIT_MAX         per-IP requests per RATE_LIMIT_WINDOW_SEC (default 300)
+//   SERVER_RPC_PROXY_URLS  upstream JSON-RPC list for /rpc, comma-separated;
+//                          the proxy fails over to the next entry on 429/5xx
+//                          (SERVER_RPC_PROXY_URL still works as a single URL)
+//                          default testnet: <network RPC>,https://monad-testnet.drpc.org
+//   RATE_LIMIT_MAX         per-IP API requests per RATE_LIMIT_WINDOW_SEC (default 300)
+//   RPC_RATE_LIMIT_MAX     per-IP /rpc requests per window (default 1000 — wallets
+//                          are bursty; a tight API budget breaks them)
 //   RATE_LIMIT_WINDOW_SEC  window in seconds (default 60)
+// The limiter keys clients on X-Forwarded-For (Caddy sets it): Bun's
+// requestIP() only sees the proxy's socket address, which would merge EVERY
+// visitor into one bucket and 429 the whole site (see docs/deployment.md §9).
 import { cors } from "@elysiajs/cors";
 import { swagger } from "@elysiajs/swagger";
 import { Elysia, t } from "elysia";
@@ -58,8 +66,15 @@ const NETWORK = (process.env.SERVER_NETWORK as Network) ?? Network.MonadLocalnet
 const PORT = Number(process.env.SERVER_PORT ?? 8787);
 const STATIC_DIR = process.env.SERVER_STATIC_DIR;
 const CORS_ORIGIN = process.env.SERVER_CORS_ORIGIN ?? "*";
-const RPC_PROXY_URL = process.env.SERVER_RPC_PROXY_URL?.trim() || getRpc(NETWORK);
+const RPC_PROXY_URLS = (
+  process.env.SERVER_RPC_PROXY_URLS ??
+  process.env.SERVER_RPC_PROXY_URL ??
+  (NETWORK === Network.MonadTestnet
+    ? `${getRpc(NETWORK)},https://monad-testnet.drpc.org`
+    : getRpc(NETWORK))
+).trim();
 const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX ?? 300);
+const RPC_RATE_LIMIT_MAX = Number(process.env.RPC_RATE_LIMIT_MAX ?? 1000);
 const RATE_LIMIT_WINDOW_SEC = Number(process.env.RATE_LIMIT_WINDOW_SEC ?? 60);
 const FAUCET_AMOUNT_MON = Number(process.env.FAUCET_AMOUNT_MON ?? 30);
 const FAUCET_COOLDOWN_SEC = Number(process.env.FAUCET_COOLDOWN_SEC ?? 60);
@@ -156,12 +171,50 @@ function staticFile(filePath: string): Response {
   });
 }
 
+// ── rate limiting ────────────────────────────────────────────────────────────
+
+const RPC_PATH = "/rpc";
+
+/** True for the JSON-RPC proxy path (wallet + UI chain reads). */
+function isRpcRequest(request: Request): boolean {
+  return new URL(request.url).pathname === RPC_PATH;
+}
+
+/** True for static bundle files — page loads must not eat the API budget. */
+function isStaticAsset(request: Request): boolean {
+  return request.method === "GET" && /\.[a-z0-9]{1,10}$/i.test(new URL(request.url).pathname);
+}
+
+/** Client IP for rate-limit keys: X-Forwarded-For first (Caddy sets it — Bun's
+ * requestIP() reports the proxy's own address 127.0.0.1, which would put every
+ * visitor in one shared bucket), falling back to the socket address. */
+function clientIp(
+  request: Request,
+  server?: { requestIP?: (r: Request) => { address?: string } | null } | null,
+): string {
+  const raw = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "";
+  // strip an optional port: "[v6]:port" or "v4:port"; a bare IPv6 has more
+  // than one colon and must be kept whole (the key only needs determinism)
+  let first = raw;
+  if (first.startsWith("[") && first.includes("]")) {
+    first = first.slice(1, first.indexOf("]"));
+  } else if (first.split(":").length === 2) {
+    first = first.split(":")[0];
+  }
+  if (first) return first;
+  try {
+    return server?.requestIP?.(request)?.address ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 // ── app ──────────────────────────────────────────────────────────────────────
 
 export interface ServerDeps {
   provider: Provider;
   signer: TxSigner;
-  /** upstream JSON-RPC for POST /rpc */
+  /** upstream JSON-RPC for POST /rpc, comma-separated for failover */
   rpcUrl: string;
   enrollmentPath: string;
   /** chain id of the served network (epoch-geometry lookup) */
@@ -179,6 +232,10 @@ export function buildApp({
   geometry,
 }: ServerDeps) {
   const { client } = provider;
+  const rpcUrls = rpcUrl
+    .split(",")
+    .map((url) => url.trim())
+    .filter(Boolean);
   const withTxLock = makeMutex();
   // per-address faucet cooldown (in-memory)
   const faucetCooldown = new Map<Address, number>();
@@ -221,7 +278,21 @@ export function buildApp({
         contentSecurityPolicy: { reportOnly: true },
       }),
     )
-    .use(rateLimit({ duration: RATE_LIMIT_WINDOW_SEC * 1000, max: RATE_LIMIT_MAX }))
+    .use(
+      rateLimit({
+        duration: RATE_LIMIT_WINDOW_SEC * 1000,
+        // /rpc (wallet traffic) gets its own, much larger budget — the key is
+        // tier-suffixed so API requests and RPC requests never share counters
+        max: (_key, request) => (isRpcRequest(request) ? RPC_RATE_LIMIT_MAX : RATE_LIMIT_MAX),
+        generator: (request, server) =>
+          `${clientIp(request, server)}|${isRpcRequest(request) ? "rpc" : "api"}`,
+        skip: (request) => isStaticAsset(request),
+        errorResponse: new Response(JSON.stringify({ error: "rate limit exceeded — retry shortly" }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        }),
+      }),
+    )
     .use(swagger({ path: "/swagger" }))
     .onError(({ code, error, set }) => {
       set.status = code === "VALIDATION" ? 400 : 500;
@@ -362,13 +433,41 @@ export function buildApp({
         set.status = 400;
         return { error: "invalid JSON-RPC body" };
       }
-      const upstream = await fetch(rpcUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body,
+      // fail over on upstream throttling/outage: the public testnet RPC 429s
+      // datacenter IPs, and a dead endpoint answers 401. Real JSON-RPC errors
+      // (400, or 200 with an error object) pass through untouched.
+      const FAILOVER_STATUSES = new Set([401, 403, 429, 502, 503, 504]);
+      let lastStatus = 502;
+      let lastBody = JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32000, message: "no RPC upstream reachable" },
       });
-      return new Response(await upstream.text(), {
-        status: upstream.status,
+      for (const url of rpcUrls) {
+        let upstream: Response;
+        try {
+          upstream = await fetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body,
+          });
+        } catch (error) {
+          console.warn(`[rpc] upstream ${url} unreachable (${errorLine(error)}) — failing over`);
+          continue;
+        }
+        const text = await upstream.text();
+        lastStatus = upstream.status;
+        lastBody = text;
+        if (!FAILOVER_STATUSES.has(upstream.status)) {
+          return new Response(text, {
+            status: upstream.status,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        console.warn(`[rpc] upstream ${url} answered ${upstream.status} — failing over`);
+      }
+      return new Response(lastBody, {
+        status: lastStatus,
         headers: { "content-type": "application/json" },
       });
     })
@@ -449,12 +548,14 @@ async function main() {
   console.log(
     `faucet ${FAUCET_ENABLED ? `enabled: ${FAUCET_AMOUNT_MON} MON / ${FAUCET_COOLDOWN_SEC}s per address` : "disabled"}`,
   );
-  console.log(`rate limit ${RATE_LIMIT_MAX} req / ${RATE_LIMIT_WINDOW_SEC}s per IP`);
-  console.log(`rpc proxy → ${RPC_PROXY_URL}`);
+  console.log(
+    `rate limit ${RATE_LIMIT_MAX} API / ${RPC_RATE_LIMIT_MAX} rpc req / ${RATE_LIMIT_WINDOW_SEC}s per client IP`,
+  );
+  console.log(`rpc proxy → ${RPC_PROXY_URLS}`);
   console.log(`enrollment ${enrollmentPath}`);
   if (STATIC_DIR) console.log(`static UI ${STATIC_DIR}`);
 
-  const app = buildApp({ provider, signer, rpcUrl: RPC_PROXY_URL, enrollmentPath, chainId, geometry });
+  const app = buildApp({ provider, signer, rpcUrl: RPC_PROXY_URLS, enrollmentPath, chainId, geometry });
   app.listen({ port: PORT, hostname: "0.0.0.0" });
   console.log(`listening on http://0.0.0.0:${PORT} · docs http://localhost:${PORT}/swagger\n`);
 }
