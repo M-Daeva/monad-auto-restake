@@ -19,6 +19,8 @@
 //   STAKING_DEMO_FUND_MON      funding amount (default 5 MON)
 //   STAKING_DEMO_STAKE_MON     stake amount   (default 2 MON)
 //   STAKING_DEMO_TIMEOUT_MIN   max minutes to wait for an epoch boundary (default 90)
+//   VALIDATOR_ID               validator id (default 1 — solonet's single validator;
+//                              testnet: 282 = cortex-validator-testnet)
 import {
   decodeFunctionResult,
   encodeFunctionData,
@@ -44,7 +46,7 @@ import { createProvider } from "../common";
 import { loadAdminSigner } from "./signer.node";
 import { getRpc } from "./utils";
 
-const VALIDATOR_ID = 1n; // solonet auto-registers its single validator as id 1
+const VALIDATOR_ID = BigInt(process.env.VALIDATOR_ID ?? "1"); // solonet default 1
 const FUND_AMOUNT = parseEther(process.env.STAKING_DEMO_FUND_MON ?? "5");
 const STAKE_AMOUNT = parseEther(process.env.STAKING_DEMO_STAKE_MON ?? "2");
 const STEP_TIMEOUT_MS = Number(process.env.STAKING_DEMO_TIMEOUT_MIN ?? 90) * 60_000;

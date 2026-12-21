@@ -1,7 +1,7 @@
 # VPS Deployment (testnet demo)
 
 **Status:** Draft · December 2026
-**Companion docs:** `autocompound-spec.md` (protocol), `KNOWLEDGE.md` (chain quirks)
+**Companion docs:** `autocompound-spec.md` (protocol), `KNOWLEDGE.md` (chain quirks), `validator/README.md` (validator-facing summary)
 
 Testnet demo topology: the UI backend and the keeper on one VPS (pm2), the UI served from the same origin, the chain itself is the public Monad testnet. One public https origin serves API + JSON-RPC proxy + static UI. Localnet/solonet is out of scope here — it needs an 8GB+ box and a docker build; a small VPS can't run it.
 
@@ -142,7 +142,7 @@ curl -X POST https://api.example.com/rpc -H 'content-type: application/json' \
 ```
 
 - UI loads over https; add the network in Rabby: RPC `https://api.example.com/rpc`, chain id **10143**.
-- **Re-verify precompile getter names on testnet** (KNOWLEDGE.md §5): a newer upstream snapshot renamed getters (`getDelegations` → `getValidatorsForDelegator`); `find-validator` and the UI Validators tab use them and fail loudly if renamed. Pick a registered testnet validator via `bun run find-validator` / the Validators tab — you don't need your own.
+- **Re-verify precompile getter names on testnet** (KNOWLEDGE.md §5): a newer upstream snapshot renamed getters (`getDelegations` → `getValidatorsForDelegator`); `find-validator` and the UI Validators tab use them and fail loudly if renamed. The staging validator is **cortex-validator-testnet (ID 282)** — see §11 for how it was found.
 - **Demo pacing**: testnet epochs are ~4h12m and the keeper compounds once per epoch — nobody watches a compound happen live. Pre-stage: delegate + enroll a demo account before the session; the UI then shows live vault/keeper state, epoch countdown and compound history.
 - **Attendee faucet friction**: the backend faucet is disabled on testnet (by design → official faucet, captcha). Pre-fund a couple of demo addresses and hand them out.
 - Watch the admin balance: vault deploys + keeper gas all spend from it (in-memory faucet cooldown is localnet-only and irrelevant here).
@@ -178,3 +178,76 @@ pm2 restart restake-server restake-keeper
 - **Vault deploys failing with a cryptic RPC error** (e.g. "Missing or invalid parameters.") almost always means the admin is out of MON: the public testnet RPC rejects an underfunded `sendRawTransaction` with a generic `-32000`. Check `cast balance 0x<admin> --rpc-url https://testnet-rpc.monad.xyz`, fund at faucet.monad.xyz if needed. (The current server surfaces the real reason and refuses with an actionable message when the keeper signer has < 0.2 MON.)
 - **`429` from the site's own `/rpc` + empty/truncated validator list**: the rate limiter (see §9) or an upstream throttling the VPS IP. `pm2 logs restake-server` distinguishes them — `[rpc] upstream … answered 429 — failing over` is the upstream, `{"error":"rate limit exceeded…"}` responses are the limiter. The validator list paginates 100/page, so a mid-load RPC failure truncates it and a total failure empties it.
 - **`401` / CSP warnings mentioning `testnet-rpc2.monad.xyz`**: that public endpoint is dead (401 for everyone since 2026-12-20). The UI no longer references it, but wallets ship it in their built-in chain RPC lists — remove it from Rabby's Monad Testnet RPC list and keep `https://<hostname>/rpc` (and optionally `https://testnet-rpc.monad.xyz`) as the wallet's endpoints.
+
+## 11. Demo scripts (end-to-end verification)
+
+The repo's demo scripts run the complete staking lifecycle against the real chain. On testnet they need the validator ID and the funded ADMIN account (§4):
+
+1. **Validator ID:** search by the staking **auth address** — not the MonadVision listing key. The two can differ: the staging validator cortex-validator-testnet is listed as `0xB906…` on MonadVision, but its staking auth address is `0xAcA6…`:
+
+   ```bash
+   bun run find-validator 0xAcA6453FD9B6f092A9465774B0bF7253395eFD42
+   # ✓ validator ID: 282 (in the ACTIVE validator set)
+   ```
+
+   `find-validator` (read-only, no signer) pages `getExecutionValidatorSet` and matches `getValidator().authAddress`, and — if the validator is not in the active set — scans registered IDs (IDs are assigned sequentially at registration; the precompile has no address→id lookup).
+   **Prerequisite: the validator must actually be registered in the staking precompile** (via `staking-cli` register, per the [Monad validator docs](https://docs.monad.xyz/node-ops/staking/register)) with the address you search for as its **auth address**. A page existing on MonadVision is *not* sufficient — the explorer can list validators the precompile does not know. If `find-validator` prints "not registered in the staking precompile on this network", check: (a) was the registration tx sent on *this* network (testnet chain id 10143), (b) does the auth address differ from the address you searched (the staking auth key is what `getValidator` returns — it can differ from the MonadVision listing key; that's exactly what happened with cortex-validator-testnet), (c) if the ID space grew past the scan's margin, raise `FIND_SCAN_MARGIN`.
+   Fallbacks: the operator's registration output (staking-cli prints the ID), the UI's **Validators** tab (active set with IDs and auth addresses), or MonadVision's validator page. If the testnet build renamed the getters, the script and the UI will fail loudly and need the ABI synced — see §12.
+2. **Point the demo scripts at the validator** — `VALIDATOR_ID` is an env override (default `1` = solonet's single validator), so no source edits: the steps below just prefix it.
+3. **Plain delegator round trip** (delegate → claim → undelegate → withdraw, direct against the precompile):
+
+   ```bash
+   VALIDATOR_ID=282 bun run staking-demo
+   ```
+
+4. **Full vault round trip** (deploy → deposit → delegate through the vault → keeper `compoundFor` → pause/resume probes → unstake → `withdrawTo`):
+
+   ```bash
+   VALIDATOR_ID=282 bun run vault-demo    # VAULT_FUND_MON=20 VAULT_STAKE_MON=2 by default
+   ```
+
+   The script prints the enrollment entry at the end. To leave the vault enrolled for the keeper instead of unstaking it:
+
+   ```bash
+   VALIDATOR_ID=282 VAULT_KEEP_DELEGATED=1 bun run vault-demo
+   # copy the printed enrollment entry into scripts/backend/keeper-enrollment.json
+   # (or POST it to the backend: {"delegator": "0x…", "vault": "0x…", "validatorId": 282})
+   ```
+
+5. **Watch the keeper compound it.** The keeper log shows the gate decisions per pair and the compound confirmation (`✓ compounded … FEE-CLAIM …`). On testnet, compounding fires when the economics gate is satisfied (rewards ≥ 10× gas) outside the delay window — with a 2 MON stake this can take a while; larger `VAULT_STAKE_MON` compounds sooner.
+6. **Verify on the explorer.** The vault's stake on the validator's [MonadVision page](https://testnet.monadvision.com/validator/0xB906428D4Bd932C582A75b43B69AA4e8D12BE22A) (keyed by its listing address — it shows ID 282) grows by the compounded rewards; tx links: `https://testnet.monadscan.com/tx/<hash>`.
+
+Keeper env knobs (all optional; set them in the pm2 env block):
+
+| Var | Default | Meaning |
+|---|---|---|
+| `KEEPER_INTERVAL_MS` | 10000 | poll interval |
+| `KEEPER_RESERVE_MON` | 1 | never spend the keeper below this balance (gate 3) |
+| `KEEPER_MIN_STAKE_MON` | 5 | minimum active stake to compound (gate 2, D16 — profitability is not a gate) |
+| `KEEPER_MARGIN_BLOCKS` | 5 | don't compound within N blocks of the epoch boundary |
+| `KEEPER_COMPOUND_GAS` | 600000 | gas-limit bound for the economics gate (measured 559,047 on solonet) |
+| `KEEPER_MAX_COMPOUNDS` | 0 (unlimited) | exit after N successful compounds (dry runs) |
+| `KEEPER_ENROLLMENT` / `KEEPER_STATE` | repo paths | override the JSON locations |
+| `KEEPER_EPOCH_LENGTH` / `KEEPER_EPOCH_DELAY` | per chain id | override epoch geometry |
+
+Every successful compound logs a `FEE-CLAIM (V1, off-chain)` line: validator, delegator, vault, epoch, gas × fee per gas. That is the validator's billing statement — keep the logs (they're also on the §12 backups list).
+
+## 12. Staging checklist (collaborating validator)
+
+Target: **cortex-validator-testnet, ID 282** on Monad testnet — MonadVision listing key [`0xB906428D4Bd932C582A75b43B69AA4e8D12BE22A`](https://testnet.monadvision.com/validator/0xB906428D4Bd932C582A75b43B69AA4e8D12BE22A), staking auth address `0xAcA6453FD9B6f092A9465774B0bF7253395eFD42`.
+
+- [ ] ADMIN account created (fresh throwaway key, §4), funded, balance visible
+- [ ] `SERVER_NETWORK=MonadTestnet` — `/info` returns chain 10143 + epoch
+- [x] The validator is **registered in the staking precompile on testnet** — `find-validator 0xAcA6…` (auth address, 2026-12-21) → ID 282, active set. Search by the auth address, not the MonadVision listing key (see §11).
+- [ ] Demo scripts run against the found ID (`VALIDATOR_ID=282` — §11)
+- [x] Precompile getters re-verified on the testnet build (2026-12-21, read-only probe): `getExecutionValidatorSet`, `getValidator`, `getEpoch`, `getDelegator`, `getDelegations` all decode with the repo layouts (`scripts/common/schema/monad-staking.ts`). **The testnet build keeps the OLD names** — `getValidatorsForDelegator` reverts "method not supported", so no ABI/UI sync needed. The rename exists only in a newer upstream snapshot; re-check before mainnet.
+- [ ] `inDelay` semantics re-verified on testnet (solonet: `inDelay=false` → n+1, `true` → n+2 — re-probe before trusting the keeper's timing gate here). Read-only part confirmed: `getEpoch` decodes (`inDelay=false` at epoch 1802, ~24k blocks before the delay window); the boundary behavior itself needs a timed compound (the `vault-demo` run observes it).
+- [ ] `staking-demo` and `vault-demo` pass against testnet (real fees, finality, funded-account delay confirmed)
+- [ ] First vaults deployed for the test delegators (`POST /vault/deploy`); keeper compounds at least one pair on validator `<N>`; `FEE-CLAIM` line recorded
+- [ ] Gas re-measured on testnet (`GAS_MEASURE_NETWORK=MonadTestnet GAS_MEASURE_VALIDATOR_ID=<N> bun run gas-measure`) — solonet runs 9–17% above mainnet-doc figures; testnet is the number to quote for mainnet pricing. Real testnet receipts so far (2026-12-21, explorer): `vault.delegate` 444,701 gas, `vault.configure` 106,248 gas, both billed at the limit, **base fee 100 gwei** (effective 102) → 0.0454 MON / 0.0108 MON. Pending: deploy, `compoundFor`, undelegate, withdraw txs.
+- [ ] **Staging economics finding:** testnet base fee is 100 gwei, so each compound costs ~0.06 MON. The old economics gate (rewards ≥ 10× gas) made demo-sized stakes never compound — it was removed in D16 (2026-12-21) and replaced by a minimum-stake gate (`KEEPER_MIN_STAKE_MON`, default 5 MON): the keeper now compounds any enrolled position ≥ 5 MON regardless of profitability; the validator's funding/enrollment is the cost control. With ~4.9 MON on the admin, the reserve gate (1 MON) allows ~60 compounds before the keeper pauses — keep the admin topped up.
+- [ ] Rabby browser pass of the full UI flow (§8) by at least two people
+- [ ] Explorer verification: vault stake visible and growing on the validator's MonadVision page; txs on monadscan
+- [ ] Unstake round trip from the UI (undelegate → wait → withdraw → withdrawTo) with the delegator's own wallet
+
+**Backups:** `keeper-enrollment.json`, `keeper-state.json`, the admin key (off the server), and the keeper logs (funding statements).

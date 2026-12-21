@@ -30,6 +30,8 @@
 //   VAULT_TIMEOUT_MIN   max minutes per wait (default 15)
 //   VAULT_KEEP_DELEGATED=1  skip the final unstake — leave the vault enrolled
 //                           for the keeper (prints the enrollment entry)
+//   VALIDATOR_ID            validator id (default 1 — solonet's single validator;
+//                           testnet: 282 = cortex-validator-testnet)
 import {
   createWalletClient,
   decodeEventLog,
@@ -59,7 +61,7 @@ import { loadAdminSigner } from "./signer.node";
 import { getRpc } from "./utils";
 import { deriveVaultAddress, vaultDeployData } from "./vault-address";
 
-const VALIDATOR_ID = 1n; // solonet auto-registers its single validator as id 1
+const VALIDATOR_ID = BigInt(process.env.VALIDATOR_ID ?? "1"); // solonet default 1
 const FUND_AMOUNT = parseEther(process.env.VAULT_FUND_MON ?? "20");
 const STAKE_AMOUNT = parseEther(process.env.VAULT_STAKE_MON ?? "2");
 const STEP_TIMEOUT_MS = Number(process.env.VAULT_TIMEOUT_MIN ?? 15) * 60_000;

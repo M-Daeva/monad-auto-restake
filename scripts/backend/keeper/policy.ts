@@ -1,7 +1,7 @@
 // keeper/policy.ts — the pure gate logic of the keeper (docs/autocompound-spec.md §4).
 // No I/O, no chain access: the loop feeds it snapshots, it returns a decision.
 // Unit-tested in scripts/tests/keeper-policy.test.ts ("keeper sim", spec §9).
-import type { Address } from "viem";
+import { parseEther, type Address } from "viem";
 
 export interface EpochInfo {
   epoch: bigint;
@@ -53,10 +53,11 @@ export type GateReason =
   | "disabled"
   | "excluded"
   | "no-active-stake"
+  | "below-min-stake"
+  | "below-dust"
   | "already-compounded-this-epoch"
   | "below-interval"
   | "in-flight"
-  | "below-economics-threshold"
   | "insufficient-keeper-balance";
 
 export interface GateDecision {
@@ -67,27 +68,36 @@ export interface GateDecision {
 export interface PolicyConfig {
   /** don't submit closer than this many blocks to the epoch boundary (race → n+2) */
   marginBlocks: number;
-  /** economics gate: rewards must be ≥ 10 × gasCost (spec §4.1 gate 2) */
-  economicsMultiplier: number;
+  /** minimum ACTIVE stake for compounding (spec §4.1 gate 2) — the service's
+   * small-delegator floor. Profitability is deliberately NOT a gate: the
+   * validator controls cost by whom they fund/enroll (gate 6), not the keeper. */
+  minStake: bigint;
   /** gate 5: at most one compound per epoch per pair */
   minIntervalEpochs: number;
 }
 
 export const DEFAULT_POLICY: PolicyConfig = {
   marginBlocks: 5,
-  economicsMultiplier: 10,
+  minStake: parseEther("5"),
   minIntervalEpochs: 1,
 };
 
 /**
  * Spec §4.1 gate order:
  *   1. epoch timing gate   (delay window / boundary margin)
- *   2. economics gate      (rewards vs 10× gas, dust floor)
+ *   2. min-stake gate      (active stake ≥ 5 MON) + dust guard
+ *                          (the precompile reverts on rewards below 1 gwei)
  *   3. gas reserve gate    (keeper's own balance)
  *   4. in-flight gate      (pending tx for the pair)
  *   5. min-interval gate   (one compound per epoch)
  *   6. funding gate        (V1: off-chain — enrollment set, applied by the caller)
  * Plus the on-chain safety gates (vault deployed / enabled / excluded / active stake).
+ *
+ * D16 (2026-12-21): the old ECONOMICS gate (rewards ≥ 10× gas) was removed —
+ * it was priced for ~1 gwei mainnet gas and degenerated into "never compound"
+ * at testnet's 100 gwei base fee. The keeper must restake any enrolled
+ * position with ≥ 5 MON, however (un)profitable the individual call; the
+ * validator's funding/enrollment gates are the cost control.
  */
 export function decide(
   pair: PairState,
@@ -102,6 +112,7 @@ export function decide(
   if (!pair.autoCompoundEnabled) return skip("disabled");
   if (pair.validatorExcluded) return skip("excluded");
   if (pair.activeStake === 0n) return skip("no-active-stake");
+  if (pair.activeStake < config.minStake) return skip("below-min-stake");
   if (pair.inFlight) return skip("in-flight");
 
   // epoch timing (spec §4.1 gate 1)
@@ -118,7 +129,8 @@ export function decide(
   // default; a user-set restake interval (on-chain restakeIntervalSeconds,
   // converted to blocks by the caller) replaces the per-epoch rule — a
   // sub-epoch interval compounds multiple times per epoch, a long one skips
-  // epochs. The economics gate still bounds waste either way.
+  // epochs. The dust guard below still prevents guaranteed reverts; the
+  // validator bounds cost via funding/enrollment (gate 6).
   if (pair.lastCompoundBlock !== 0n) {
     if (pair.minIntervalBlocks > 0n) {
       if (epoch.block - pair.lastCompoundBlock < pair.minIntervalBlocks) {
@@ -129,11 +141,9 @@ export function decide(
     }
   }
 
-  // economics (spec §4.1 gate 2): rewards < max(10×gasCost, dust) → skip
-  const threshold = BigInt(config.economicsMultiplier) * economics.gasCost;
-  if (pair.unclaimedRewards < (threshold > economics.dust ? threshold : economics.dust)) {
-    return skip("below-economics-threshold");
-  }
+  // dust guard (technical, not economic): the precompile reverts when rewards
+  // are below 1 gwei — submitting would waste gas on a guaranteed revert
+  if (pair.unclaimedRewards < economics.dust) return skip("below-dust");
 
   // gas reserve (spec §4.1 gate 3)
   if (economics.keeperBalance < economics.gasCost + economics.reserve) {

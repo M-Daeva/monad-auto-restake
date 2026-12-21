@@ -11,9 +11,10 @@ export const STAKING_PRECOMPILE: Address =
   "0x0000000000000000000000000000000000001000";
 
 // getDelegations/getExecutionValidatorSet signatures verified live on solonet
-// (v0.17.0, 2026-12-16). NB: a newer upstream snapshot renames the former to
-// getValidatorsForDelegator — re-verify both names against the testnet build
-// during staging before relying on them there.
+// (v0.17.0, 2026-12-16) AND on testnet (2026-12-21, read-only probe): the
+// testnet build still uses getDelegations — getValidatorsForDelegator reverts
+// "method not supported" there. The rename exists only in a newer upstream
+// snapshot; re-check before mainnet before relying on either name.
 
 /**
  * Getters are declared `nonpayable` (not `view`) on purpose: the precompile
