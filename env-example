@@ -30,8 +30,9 @@ SERVER_STATIC_DIR="../monad-auto-restake-ui/dist"
 # ── keeper (scripts/backend/keeper/keeper.ts) ────────────────────────────────
 KEEPER_NETWORK=MonadLocalnet
 KEEPER_INTERVAL_MS=10000
-# optional knobs: KEEPER_MAX_COMPOUNDS / KEEPER_RESERVE_MON / KEEPER_MARGIN_BLOCKS /
-# KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY — see keeper.ts header
+# optional knobs: KEEPER_MAX_COMPOUNDS / KEEPER_RESERVE_MON / KEEPER_MIN_STAKE_MON /
+# KEEPER_MARGIN_BLOCKS / KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY —
+# see keeper.ts header (KEEPER_MIN_STAKE_MON: min active stake to compound, default 5)
 
 # ── localnet (scripts/localnet.sh) ───────────────────────────────────────────
 # SOLONET_DIR=$HOME/dev/monad-solonet    # default; override if elsewhere

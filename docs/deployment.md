@@ -214,7 +214,7 @@ The repo's demo scripts run the complete staking lifecycle against the real chai
    # (or POST it to the backend: {"delegator": "0x…", "vault": "0x…", "validatorId": 282})
    ```
 
-5. **Watch the keeper compound it.** The keeper log shows the gate decisions per pair and the compound confirmation (`✓ compounded … FEE-CLAIM …`). On testnet, compounding fires when the economics gate is satisfied (rewards ≥ 10× gas) outside the delay window — with a 2 MON stake this can take a while; larger `VAULT_STAKE_MON` compounds sooner.
+5. **Watch the keeper compound it.** The keeper log shows the gate decisions per pair and the compound confirmation (`✓ compounded … FEE-CLAIM …`). On testnet the keeper compounds any enrolled position with ≥ 5 MON active stake (`KEEPER_MIN_STAKE_MON`, D16) outside the delay window — use `VAULT_STAKE_MON=5` or more so the pair also passes the VPS keeper's min-stake gate.
 6. **Verify on the explorer.** The vault's stake on the validator's [MonadVision page](https://testnet.monadvision.com/validator/0xB906428D4Bd932C582A75b43B69AA4e8D12BE22A) (keyed by its listing address — it shows ID 282) grows by the compounded rewards; tx links: `https://testnet.monadscan.com/tx/<hash>`.
 
 Keeper env knobs (all optional; set them in the pm2 env block):
@@ -225,7 +225,7 @@ Keeper env knobs (all optional; set them in the pm2 env block):
 | `KEEPER_RESERVE_MON` | 1 | never spend the keeper below this balance (gate 3) |
 | `KEEPER_MIN_STAKE_MON` | 5 | minimum active stake to compound (gate 2, D16 — profitability is not a gate) |
 | `KEEPER_MARGIN_BLOCKS` | 5 | don't compound within N blocks of the epoch boundary |
-| `KEEPER_COMPOUND_GAS` | 600000 | gas-limit bound for the economics gate (measured 559,047 on solonet) |
+| `KEEPER_COMPOUND_GAS` | 600000 | compoundFor gas limit (measured 559,047 on solonet) |
 | `KEEPER_MAX_COMPOUNDS` | 0 (unlimited) | exit after N successful compounds (dry runs) |
 | `KEEPER_ENROLLMENT` / `KEEPER_STATE` | repo paths | override the JSON locations |
 | `KEEPER_EPOCH_LENGTH` / `KEEPER_EPOCH_DELAY` | per chain id | override epoch geometry |
@@ -236,18 +236,18 @@ Every successful compound logs a `FEE-CLAIM (V1, off-chain)` line: validator, de
 
 Target: **cortex-validator-testnet, ID 282** on Monad testnet — MonadVision listing key [`0xB906428D4Bd932C582A75b43B69AA4e8D12BE22A`](https://testnet.monadvision.com/validator/0xB906428D4Bd932C582A75b43B69AA4e8D12BE22A), staking auth address `0xAcA6453FD9B6f092A9465774B0bF7253395eFD42`.
 
-- [ ] ADMIN account created (fresh throwaway key, §4), funded, balance visible
-- [ ] `SERVER_NETWORK=MonadTestnet` — `/info` returns chain 10143 + epoch
+- [x] ADMIN account created (fresh throwaway key, §4), funded, balance visible — `0x03e2…`, 4.88 MON (2026-12-21); at the 100 gwei base fee that funds ~60 compounds before the reserve gate pauses it
+- [x] `SERVER_NETWORK=MonadTestnet` — `/info` returns chainId 10143, epoch 1802 (`inDelay=false`), keeper `0x03e2…` (2026-12-21)
 - [x] The validator is **registered in the staking precompile on testnet** — `find-validator 0xAcA6…` (auth address, 2026-12-21) → ID 282, active set. Search by the auth address, not the MonadVision listing key (see §11).
-- [ ] Demo scripts run against the found ID (`VALIDATOR_ID=282` — §11)
 - [x] Precompile getters re-verified on the testnet build (2026-12-21, read-only probe): `getExecutionValidatorSet`, `getValidator`, `getEpoch`, `getDelegator`, `getDelegations` all decode with the repo layouts (`scripts/common/schema/monad-staking.ts`). **The testnet build keeps the OLD names** — `getValidatorsForDelegator` reverts "method not supported", so no ABI/UI sync needed. The rename exists only in a newer upstream snapshot; re-check before mainnet.
-- [ ] `inDelay` semantics re-verified on testnet (solonet: `inDelay=false` → n+1, `true` → n+2 — re-probe before trusting the keeper's timing gate here). Read-only part confirmed: `getEpoch` decodes (`inDelay=false` at epoch 1802, ~24k blocks before the delay window); the boundary behavior itself needs a timed compound (the `vault-demo` run observes it).
-- [ ] `staking-demo` and `vault-demo` pass against testnet (real fees, finality, funded-account delay confirmed)
-- [ ] First vaults deployed for the test delegators (`POST /vault/deploy`); keeper compounds at least one pair on validator `<N>`; `FEE-CLAIM` line recorded
+- [x] **First vault live via the UI** (2026-12-21 — user decision: verify through the UI, not the demo scripts): vault `0x3D51…` (owner `0x96D5…`) deployed via `POST /vault/deploy`, 7 MON delegated to validator 282 (activates at epoch 1803), `configure(true, 3600)`, and the 282 pair is in the VPS enrollment. (`staking-demo`/`vault-demo` remain available in §11 but are not required for staging.)
+- [x] **Staging economics finding resolved — D16** (2026-12-21): testnet base fee is 100 gwei, so each compound costs ~0.06 MON — the old economics gate (rewards ≥ 10× gas) made demo-sized stakes never compound. Replaced by a minimum-stake gate (`KEEPER_MIN_STAKE_MON`, default 5 MON): the keeper compounds any enrolled position ≥ 5 MON regardless of profitability; the validator's funding/enrollment is the cost control. Keep the admin topped up (reserve gate pauses at ~60 compounds).
+- [ ] `inDelay` semantics re-verified on testnet (solonet: `inDelay=false` → n+1, `true` → n+2 — re-probe before trusting the keeper's timing gate here). Read-only part confirmed: `getEpoch` decodes (`inDelay=false` at epoch 1802, ~24k blocks before the delay window). The first keeper compounds after activation will observe the boundary behavior — record them.
+- [ ] Keeper compounds at least one pair on validator 282; `FEE-CLAIM` line recorded (needs the D16 code on the VPS + the 7 MON stake active at epoch 1803)
 - [ ] Gas re-measured on testnet (`GAS_MEASURE_NETWORK=MonadTestnet GAS_MEASURE_VALIDATOR_ID=<N> bun run gas-measure`) — solonet runs 9–17% above mainnet-doc figures; testnet is the number to quote for mainnet pricing. Real testnet receipts so far (2026-12-21, explorer): `vault.delegate` 444,701 gas, `vault.configure` 106,248 gas, both billed at the limit, **base fee 100 gwei** (effective 102) → 0.0454 MON / 0.0108 MON. Pending: deploy, `compoundFor`, undelegate, withdraw txs.
-- [ ] **Staging economics finding:** testnet base fee is 100 gwei, so each compound costs ~0.06 MON. The old economics gate (rewards ≥ 10× gas) made demo-sized stakes never compound — it was removed in D16 (2026-12-21) and replaced by a minimum-stake gate (`KEEPER_MIN_STAKE_MON`, default 5 MON): the keeper now compounds any enrolled position ≥ 5 MON regardless of profitability; the validator's funding/enrollment is the cost control. With ~4.9 MON on the admin, the reserve gate (1 MON) allows ~60 compounds before the keeper pauses — keep the admin topped up.
-- [ ] Rabby browser pass of the full UI flow (§8) by at least two people
-- [ ] Explorer verification: vault stake visible and growing on the validator's MonadVision page; txs on monadscan
+- [x] Rabby UI pass — deploy → delegate → enable (2026-12-21, wallet `0x96D5…`)
+- [ ] Rabby UI pass — the unstake round trip below, plus at least one more person repeating the flow
+- [ ] Explorer verification: txs verified on monadscan (delegate + configure receipts, 2026-12-21); vault stake visible + growing on the validator's MonadVision page pending activation (epoch 1803)
 - [ ] Unstake round trip from the UI (undelegate → wait → withdraw → withdrawTo) with the delegator's own wallet
 
 **Backups:** `keeper-enrollment.json`, `keeper-state.json`, the admin key (off the server), and the keeper logs (funding statements).

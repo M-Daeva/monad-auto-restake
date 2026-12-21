@@ -9,7 +9,7 @@
 Monad's staking precompile does not auto-compound: rewards accrue every epoch (~4h12m) but only become stake when the delegator manually calls `compound()` — up to ~2,086 times a year to stay optimal. Auto-Restake removes that chore:
 
 - **Per-user vault** (`AutoCompoundVault`, deterministic CREATE2) is the staking delegator, so the precompile sees the vault as `msg.sender` — the user keeps full ownership of their stake.
-- **Keeper** (off-chain bot) watches accrued rewards and calls the vault's permissionless `compoundFor()` at the optimal moment each epoch, gated by six policy rules (timing, economics, reserve, in-flight, interval, funding). Gas is funded by validator operators.
+- **Keeper** (off-chain bot) watches accrued rewards and calls the vault's permissionless `compoundFor()` at the optimal moment each epoch, gated by six policy rules (timing, minimum stake, reserve, in-flight, interval, funding). Gas is funded by validator operators.
 - **Exit anytime:** pause, undelegate, withdraw — all owner-only plain wallet transactions, no cooperation needed.
 
 ```mermaid

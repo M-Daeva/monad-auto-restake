@@ -35,8 +35,10 @@ RPC_RATE_LIMIT_MAX=1000               # per-IP /rpc requests per window — wall
 
 # ── keeper (scripts/backend/keeper/keeper.ts) ────────────────────────────────
 KEEPER_INTERVAL_MS=10000
-# optional knobs: KEEPER_MAX_COMPOUNDS / KEEPER_RESERVE_MON / KEEPER_MARGIN_BLOCKS /
-# KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY — see keeper.ts header
+# optional knobs: KEEPER_MAX_COMPOUNDS / KEEPER_RESERVE_MON / KEEPER_MIN_STAKE_MON /
+# KEEPER_MARGIN_BLOCKS / KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY —
+# see keeper.ts header (KEEPER_MIN_STAKE_MON: min active stake to compound, default 5)
+KEEPER_MIN_STAKE_MON=5
 
 # ── mainnet (later) ──────────────────────────────────────────────────────────
 # SERVER_NETWORK=Monad
