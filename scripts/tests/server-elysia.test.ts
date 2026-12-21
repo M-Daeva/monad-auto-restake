@@ -166,6 +166,51 @@ describe("server-elysia", () => {
     });
   });
 
+  it("POST /rpc fails over to the next upstream on 429", async () => {
+    const upstream = vi.fn(async (url: string) =>
+      url === "http://rpc.local"
+        ? new Response("rate limited", { status: 429 })
+        : new Response(JSON.stringify({ jsonrpc: "2.0", result: "0x2", id: 1 }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+    );
+    vi.stubGlobal("fetch", upstream);
+
+    const failoverApp = buildApp({
+      provider: fakeProvider,
+      signer: fakeSigner,
+      rpcUrl: "http://rpc.local, http://rpc2.local",
+      enrollmentPath,
+      chainId: CHAIN_ID,
+      geometry: GEOMETRY,
+    });
+    const payload = JSON.stringify({ jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: 1 });
+    const res = await failoverApp.handle(
+      new Request("http://localhost/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: payload,
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ jsonrpc: "2.0", result: "0x2", id: 1 });
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  it("POST /rpc returns the last upstream's status when all upstreams fail", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("rate limited", { status: 429 })));
+    const payload = JSON.stringify({ jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: 1 });
+    const res = await app.handle(
+      new Request("http://localhost/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: payload,
+      }),
+    );
+    expect(res.status).toBe(429);
+  });
+
   it("POST /rpc rejects an invalid JSON body with 400", async () => {
     vi.stubGlobal("fetch", vi.fn());
     const res = await app.handle(

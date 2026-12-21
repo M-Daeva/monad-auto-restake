@@ -21,10 +21,17 @@ ADMIN_PRIVATE_KEY=0x…
 SERVER_PORT=8790
 SERVER_STATIC_DIR=/root/monad-auto-restake-ui-dist    # deploy-ui.sh rsync target
 # faucet is disabled on testnet by design (official faucet) — FAUCET_* ignored
-RATE_LIMIT_MAX=300                    # per-IP requests per window — raise for a
-                                      # demo room behind one NAT
+RATE_LIMIT_MAX=300                    # per-IP API requests per window — raise for a
+                                      # demo room behind one NAT. Keys on
+                                      # X-Forwarded-For (Caddy sets it), so each
+                                      # browser gets its own bucket.
 RATE_LIMIT_WINDOW_SEC=60
-# SERVER_RPC_PROXY_URL defaults to the testnet RPC (the /rpc endpoint's upstream)
+RPC_RATE_LIMIT_MAX=1000               # per-IP /rpc requests per window — wallets
+                                      # are bursty, so /rpc has a separate, larger
+                                      # budget than the API endpoints
+# SERVER_RPC_PROXY_URLS defaults to the testnet RPC + a drpc failover:
+# the /rpc proxy tries each upstream in order on 429/5xx/401.
+# SERVER_RPC_PROXY_URLS=https://testnet-rpc.monad.xyz,https://monad-testnet.drpc.org
 
 # ── keeper (scripts/backend/keeper/keeper.ts) ────────────────────────────────
 KEEPER_INTERVAL_MS=10000
