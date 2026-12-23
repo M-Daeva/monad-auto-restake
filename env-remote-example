@@ -53,9 +53,17 @@ KEEPER_MIN_STAKE_MON=5
 # old keeper-enrollment.json / keeper-state.json files are gone (no migration).
 KEEPER_DB=/root/monad-auto-restake/scripts/backend/keeper-db.sqlite
 # KEEPER_MNEMONIC=                     # REQUIRED off-localnet: a dedicated fleet
-#                                      # mnemonic (NOT the admin seed). Derive the
-#                                      # keys once, fund each at the faucet:
+#                                      # mnemonic (NOT the admin seed). The manager
+#                                      # AND the server read it — the server's
+#                                      # unlisted /fund page derives keeper
+#                                      # addresses from it. Derive the keys once,
+#                                      # fund each at the faucet:
 #                                      #   cast wallet import --mnemonic "<phrase>" --derivation-path "m/44'/60'/0'/0/<n>"
+# KEEPER_PM2_PREFIX=restake-keeper     # pm2 name prefix (labels the future cold
+#                                      # keepers on the /fund page)
+# FUND_COLD_PREVIEW=3                  # FLOOR of future fleet keys GET /fund/state
+#                                      # previews; grows with the last plan's coldCount
+#                                      # and any future key already holding a balance
 #                                      # the manager never sends funds on testnet/mainnet.
 # KEEPER_MAX_PAIRS=4000                # fixed override (default 0 = MEASURED: the
 #                                      # estimator derives it from compound round trips)

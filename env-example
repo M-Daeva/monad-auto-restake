@@ -46,8 +46,15 @@ KEEPER_INTERVAL_MS=10000
 # SQLite DB with the server and the keepers. Enrollment lives in the DB — the
 # old keeper-enrollment.json / keeper-state.json files are gone (no migration).
 KEEPER_DB=scripts/backend/keeper-db.sqlite
-# KEEPER_MNEMONIC=                     # dedicated fleet mnemonic; on localnet the
+# KEEPER_MNEMONIC=                     # dedicated fleet mnemonic (manager + the
+#                                      # server's unlisted /fund page both derive
+#                                      # keeper addresses from it); on localnet the
 #                                      # hardhat dev mnemonic is the default
+# KEEPER_PM2_PREFIX=restake-keeper     # pm2 name prefix (labels the future cold
+#                                      # keepers on the /fund page)
+# FUND_COLD_PREVIEW=3                  # FLOOR of future fleet keys GET /fund/state
+#                                      # previews; grows with the last plan's coldCount
+#                                      # and any future key already holding a balance
 # KEEPER_MAX_PAIRS=4000                # fixed override (default 0 = MEASURED: the
 #                                      # estimator derives it from compound round trips)
 # KEEPER_MAX_PAIRS_FLOOR=100           # estimator clamp

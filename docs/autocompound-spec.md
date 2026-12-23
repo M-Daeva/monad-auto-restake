@@ -254,7 +254,7 @@ sum(pairs over hot keepers) < delete_threshold × max_pairs × (hot_count − 1)
 
 **Submit retry.** A compound submit retries transient failures (RPC timeout/connection/429, receipt-wait timeouts) with backoff (`KEEPER_RETRY_MAX`, default 3). A broadcast whose receipt wait timed out is re-waited by tx hash — never resubmitted. Deterministic failures (on-chain revert — e.g. the delegation was removed mid-flight — and fee-cap violations) are never retried; the failed claim blocks the window so gas is not wasted re-submitting a guaranteed revert.
 
-**Keeper keys.** HD-derived from a dedicated fleet mnemonic (m/44'/60'/0'/0/n) — hot keys by definition, separable and minimally funded. Localnet: hardhat dev mnemonic default + automatic funding from the admin account. Testnet/mainnet: manual faucet funding of the derived keys.
+**Keeper keys.** HD-derived from a dedicated fleet mnemonic (m/44'/60'/0'/0/n) — hot keys by definition, separable and minimally funded. Localnet: hardhat dev mnemonic default + automatic funding from the admin account. Testnet/mainnet: fund the derived keys via the unlisted `/fund` page (D19 — ratio water-fill + cold pre-funding of future keys) or the faucet.
 
 **Localnet parity.** The manager runs under pm2 locally too (`ecosystem.local.config.cjs`) — the fleet spawn/allocate/dissolve loop is exercised on localnet exactly as on the VPS.
 
@@ -272,7 +272,7 @@ The load drops from ~1,500 checks per pair per epoch (10 s polling over a 4h12m 
 
 ## 5. `CompoundFunding` (keeper fee escrow)
 
-**V1 (recommended first release):** off-chain agreements — validators fund keepers directly per epoch/volume. No on-chain component.
+**V1 (recommended first release):** off-chain agreements — validators fund keepers directly per epoch/volume. No on-chain component. Operational tool: the unlisted **`/fund` page** (D19, DISCUSSION.md §6) — any wallet can distribute MON across the fleet through the ratio water-fill (`funding_ratio = balance / pairs`; `scripts/backend/keeper/fund.ts`) plus cold-keeper pre-funding of future HD-derived fleet keys; the backend computes plans only and never spends.
 
 **V2 (spec'd for trustless scaling):**
 

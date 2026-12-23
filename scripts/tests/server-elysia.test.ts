@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Address } from "viem";
+import { parseEther, type Address } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { Network, type Provider, type TxSigner } from "../common";
 import { openDb, type KeeperDb } from "../backend/keeper/db";
+import { HARDIHAT_MNEMONIC, keeperAddress } from "../backend/keeper/keys";
 import {
   buildApp,
   ENROLLMENT_DOMAIN,
@@ -44,8 +45,44 @@ const fakeProvider = {
     getBlockNumber: async () => 123n,
     getCode: async () => "0x",
     call: async () => ({ data: undefined }),
+    getBalance: async () => 0n,
   },
 } as unknown as Provider;
+
+/** Provider stub whose getBalance answers from a per-address wei map. */
+function providerWithBalances(balances: Record<string, bigint>): Provider {
+  return {
+    network: Network.MonadLocalnet,
+    client: {
+      getBlockNumber: async () => 123n,
+      getCode: async () => "0x",
+      call: async () => ({ data: undefined }),
+      getBalance: async ({ address }: { address: Address }) =>
+        balances[address.toLowerCase()] ?? 0n,
+    },
+  } as unknown as Provider;
+}
+
+/** A fund-capable app: fleet mnemonic + a balances map for getBalance. */
+function fundApp(balances: Record<string, bigint>) {
+  return buildApp({
+    provider: providerWithBalances(balances),
+    signer: fakeSigner,
+    rpcUrl: RPC_URL,
+    db,
+    chainId: CHAIN_ID,
+    geometry: GEOMETRY,
+    keeperMnemonic: HARDIHAT_MNEMONIC,
+  });
+}
+
+/** Seeds a one-hot (1 pair) + one-cold fleet into the keeper DB. */
+function seedFleet() {
+  db.upsertKeeper({ name: "restake-keeper-1", keyIndex: 1, role: "hot", everHot: true, spawnedAt: 0 });
+  db.upsertKeeper({ name: "restake-keeper-2", keyIndex: 2, role: "cold", everHot: false, spawnedAt: 0 });
+  db.addPair({ delegator: USER, vault: deriveVaultAddress(USER), validatorId: 1 });
+  db.assignPair(db.listPairs()[0].id, "restake-keeper-1");
+}
 
 const fakeSigner = { address: KEEPER } as unknown as TxSigner;
 
@@ -321,9 +358,194 @@ describe("server-elysia", () => {
     expect((await res.json()).error).toBeTruthy();
   });
 
+  it("GET /fund/state lists DB keepers plus future fleet keys with their balances", async () => {
+    seedFleet();
+    const addr1 = keeperAddress(HARDIHAT_MNEMONIC, 1);
+    const addr2 = keeperAddress(HARDIHAT_MNEMONIC, 2);
+    const addr3 = keeperAddress(HARDIHAT_MNEMONIC, 3);
+    const app = fundApp({
+      [addr1.toLowerCase()]: parseEther("10"),
+      [addr2.toLowerCase()]: parseEther("5"),
+      [addr3.toLowerCase()]: parseEther("1"), // a PRE-FUNDED future key
+    });
+
+    // FUND_COLD_PREVIEW is read per-request from env — pin it for the test
+    const prev = process.env.FUND_COLD_PREVIEW;
+    process.env.FUND_COLD_PREVIEW = "3";
+    try {
+      const res = await app.handle(request("GET", "/fund/state"));
+      expect(res.status).toBe(200);
+      const state = await res.json();
+
+      // 2 DB rows + 3 future keys (floor 3 = future-key count; the existing
+      // 0-pair keeper-2 is a DB row, not part of the future floor)
+      expect(state.keepers).toHaveLength(5);
+      const hot = state.keepers.find((k: { name: string }) => k.name === "restake-keeper-1");
+      expect(hot).toMatchObject({
+        address: addr1,
+        role: "hot",
+        pairs: 1,
+        balanceWei: parseEther("10").toString(),
+        ratio: "10.000000",
+        exists: true,
+      });
+      const cold = state.keepers.find((k: { name: string }) => k.name === "restake-keeper-2");
+      expect(cold).toMatchObject({
+        address: addr2,
+        pairs: 0,
+        balanceWei: parseEther("5").toString(),
+        ratio: null,
+        exists: true,
+      });
+
+      // future keys appear with their REAL balances — the operator funds
+      // them before they exist, and the page must show what arrived
+      const future3 = state.keepers.find((k: { name: string }) => k.name === "restake-keeper-3");
+      expect(future3).toMatchObject({
+        address: addr3,
+        role: "cold",
+        pairs: 0,
+        balanceWei: parseEther("1").toString(),
+        ratio: null,
+        exists: false,
+      });
+      const future4 = state.keepers.find((k: { name: string }) => k.name === "restake-keeper-4");
+      expect(future4).toMatchObject({ exists: false, balanceWei: "0" });
+      const future5 = state.keepers.find((k: { name: string }) => k.name === "restake-keeper-5");
+      expect(future5).toMatchObject({ exists: false, balanceWei: "0" });
+    } finally {
+      if (prev === undefined) delete process.env.FUND_COLD_PREVIEW;
+      else process.env.FUND_COLD_PREVIEW = prev;
+    }
+  });
+
+  it("GET /fund/state previews at least the last plan's coldCount future keys", async () => {
+    seedFleet();
+    const app = fundApp({
+      [keeperAddress(HARDIHAT_MNEMONIC, 1).toLowerCase()]: parseEther("1"),
+    });
+    // the operator plans to pre-fund 5 cold keepers (#2 exists, #3..#6 future)
+    const planRes = await app.handle(
+      request("POST", "/fund/plan", { amountMon: 0, coldCount: 5, coldAmountMon: 1 }),
+    );
+    expect(planRes.status).toBe(200);
+
+    const prev = process.env.FUND_COLD_PREVIEW;
+    process.env.FUND_COLD_PREVIEW = "3"; // below the plan's 5 — the floor must grow
+    try {
+      const res = await app.handle(request("GET", "/fund/state"));
+      expect(res.status).toBe(200);
+      const state = await res.json();
+      const futureNames = state.keepers
+        .filter((k: { exists: boolean }) => !k.exists)
+        .map((k: { name: string }) => k.name);
+      expect(futureNames).toEqual([
+        "restake-keeper-3",
+        "restake-keeper-4",
+        "restake-keeper-5",
+        "restake-keeper-6",
+        "restake-keeper-7",
+      ]);
+    } finally {
+      if (prev === undefined) delete process.env.FUND_COLD_PREVIEW;
+      else process.env.FUND_COLD_PREVIEW = prev;
+    }
+  });
+
+  it("GET /fund/state without a fleet mnemonic answers 503", async () => {
+    const res = await app.handle(request("GET", "/fund/state")); // default app: no keeperMnemonic
+    expect(res.status).toBe(503);
+    expect((await res.json()).error).toContain("KEEPER_MNEMONIC");
+  });
+
+  it("POST /fund/plan water-fills the deposit and pre-funds cold keepers", async () => {
+    seedFleet();
+    const addr1 = keeperAddress(HARDIHAT_MNEMONIC, 1);
+    const addr2 = keeperAddress(HARDIHAT_MNEMONIC, 2);
+    const addr3 = keeperAddress(HARDIHAT_MNEMONIC, 3);
+    const app = fundApp({
+      [addr1.toLowerCase()]: parseEther("10"), // 1 pair → ratio 10
+      [addr2.toLowerCase()]: parseEther("5"), // 0 pairs → ∞, never water-filled
+    });
+
+    const res = await app.handle(
+      request("POST", "/fund/plan", { amountMon: 5, coldCount: 2, coldAmountMon: 1 }),
+    );
+    expect(res.status).toBe(200);
+    const plan = await res.json();
+
+    // hot: the only keeper with pairs gets the whole deposit
+    expect(plan.transfers).toHaveLength(3);
+    expect(plan.transfers[0]).toMatchObject({
+      name: "restake-keeper-1",
+      address: addr1,
+      amountWei: parseEther("5").toString(),
+      kind: "hot",
+      exists: true,
+      ratioBefore: "10.000000",
+      ratioAfter: "15.000000",
+    });
+    // cold: the current cold keeper, then the future key #3
+    expect(plan.transfers[1]).toMatchObject({
+      name: "restake-keeper-2",
+      address: addr2,
+      amountWei: parseEther("1").toString(),
+      kind: "cold",
+      exists: true,
+      ratioBefore: null,
+    });
+    expect(plan.transfers[2]).toMatchObject({
+      name: "restake-keeper-3",
+      address: addr3,
+      amountWei: parseEther("1").toString(),
+      kind: "cold",
+      exists: false,
+    });
+    expect(plan.totalWei).toBe(parseEther("7").toString());
+    expect(plan.depositWei).toBe(parseEther("5").toString());
+    expect(plan.coldWei).toBe(parseEther("2").toString());
+    expect(plan.unusedWei).toBe("0");
+  });
+
+  it("POST /fund/plan reports the deposit as unused when no keeper has pairs", async () => {
+    // only a cold keeper in the fleet — the water-fill has no participants
+    db.upsertKeeper({ name: "restake-keeper-1", keyIndex: 1, role: "cold", everHot: false, spawnedAt: 0 });
+    const addr1 = keeperAddress(HARDIHAT_MNEMONIC, 1);
+    const app = fundApp({ [addr1.toLowerCase()]: parseEther("5") });
+
+    const res = await app.handle(request("POST", "/fund/plan", { amountMon: 5 }));
+    expect(res.status).toBe(200);
+    const plan = await res.json();
+    expect(plan.transfers).toHaveLength(0);
+    expect(plan.unusedWei).toBe(parseEther("5").toString());
+  });
+
+  it("POST /fund/plan rejects an empty request and a bad amount", async () => {
+    const empty = await app.handle(
+      request("POST", "/fund/plan", { amountMon: 0, coldCount: 0, coldAmountMon: 0 }),
+    );
+    expect(empty.status).toBe(400);
+    expect((await empty.json()).error).toContain("nothing to fund");
+
+    const negative = await app.handle(
+      request("POST", "/fund/plan", { amountMon: -1 }),
+    );
+    expect(negative.status).toBe(400);
+
+    const missing = await app.handle(request("POST", "/fund/plan", {}));
+    expect(missing.status).toBe(400);
+  });
+
   it("unknown routes return a JSON 404", async () => {
     const res = await app.handle(request("GET", "/nope"));
     expect(res.status).toBe(404);
     expect((await res.json()).error).toBe("not found");
+  });
+
+  it("GET /fund is the PAGE path, not the API (API lives at /fund/state)", async () => {
+    // no static dir in tests → the fallback 404s; the API must never answer
+    // at /fund, or the SPA page would return JSON instead of the bundle
+    const res = await app.handle(request("GET", "/fund"));
+    expect(res.status).toBe(404);
   });
 });

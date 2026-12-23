@@ -21,6 +21,19 @@
 //                               (the wallet signature is the enrollment auth)
 //   DELETE /enrollment          same body, op:"remove" — remove the pair
 //   POST   /rpc                 JSON-RPC proxy to the chain (VPS deployments)
+//   GET    /fund/state          keeper-fleet funding state (the unlisted
+//                               /fund page — the PAGE owns /fund via the SPA
+//                               fallback, the API lives under /fund/state +
+//                               /fund/plan): per-keeper pairs/balance/ratio
+//                               for every DB keeper PLUS the next derivable
+//                               fleet keys (exists=false, fundable BEFORE
+//                               they exist — their balances are included so
+//                               pre-funded future keepers show up)
+//   POST   /fund/plan           { amountMon, coldCount, coldAmountMon } →
+//                               the distribution plan (keeper/fund.ts ratio
+//                               water-fill). The server only COMPUTES: the
+//                               operator's connected wallet sends the
+//                               transfers — /fund is permissionless by design
 //   GET    /swagger             interactive API docs
 //   GET    *                    static UI (SERVER_STATIC_DIR, SPA fallback)
 //
@@ -36,6 +49,15 @@
 //   RPC_RATE_LIMIT_MAX     per-IP /rpc requests per window (default 1000 — wallets
 //                          are bursty; a tight API budget breaks them)
 //   RATE_LIMIT_WINDOW_SEC  window in seconds (default 60)
+//   KEEPER_MNEMONIC        the fleet mnemonic — ALSO read here (not only by the
+//                          keeper manager): /fund derives keeper addresses from
+//                          it. Required off-localnet (the hardhat dev mnemonic
+//                          is the localnet default), same as the manager.
+//   KEEPER_PM2_PREFIX      keeper pm2 name prefix (default "restake-keeper") —
+//                          labels the future fleet keys in the /fund state
+//   FUND_COLD_PREVIEW      floor of future fleet keys GET /fund/state previews
+//                          (default 3); grows with the last plan's coldCount
+//                          and every future key that already holds a balance
 // The limiter keys clients on X-Forwarded-For (Caddy sets it): Bun's
 // requestIP() only sees the proxy's socket address, which would merge EVERY
 // visitor into one bucket and 429 the whole site (see docs/deployment.md §9).
@@ -68,7 +90,9 @@ import {
   type TxSigner,
 } from "../common";
 import { openDb, type KeeperDb } from "./keeper/db";
+import { coldTargets, distributeDeposit, formatRatio } from "./keeper/fund";
 import { geometryFor } from "./keeper/geometry";
+import { HARDIHAT_MNEMONIC, keeperAddress, keeperName } from "./keeper/keys";
 import { loadAdminSigner } from "./signer.node";
 import { getRpc, getRpcList } from "./utils";
 import { deriveVaultAddress, deployVault, vaultStatus } from "./vault-address";
@@ -242,6 +266,12 @@ export interface ServerDeps {
   /** chain id of the served network (epoch-geometry lookup) */
   chainId: number;
   geometry: { length: number; delay: number };
+  /** fleet mnemonic — /fund derives keeper addresses from it (empty = /fund
+   * answers 503; keep the mnemonic off the server if funding pages are not
+   * served). Localnet fallback: the hardhat dev mnemonic. */
+  keeperMnemonic?: string;
+  /** keeper pm2 name prefix (labels future cold keepers in the /fund queue) */
+  keeperPm2Prefix?: string;
 }
 
 /** Builds the app with injected deps (tests pass a fake provider + temp DB). */
@@ -252,6 +282,8 @@ export function buildApp({
   db,
   chainId,
   geometry,
+  keeperMnemonic = "",
+  keeperPm2Prefix = "restake-keeper",
 }: ServerDeps) {
   const { client } = provider;
   const rpcUrls = rpcUrl
@@ -499,6 +531,129 @@ export function buildApp({
       });
     })
 
+    // ── /fund: keeper-fleet funding (unlisted, permissionless — the
+    // operator's connected wallet sends the transfers, the server only
+    // computes the plan; pairs live in its DB, balances come from the chain).
+    // The PAGE lives at /fund (SPA fallback serves index.html there) — the
+    // API must NOT claim GET /fund, or the page would return JSON instead.
+    .get("/fund/state", async ({ set }) => {
+      if (!keeperMnemonic) {
+        set.status = 503;
+        return { error: "KEEPER_MNEMONIC is not set on the server — /fund cannot derive keeper addresses" };
+      }
+      const { keepers, rows } = await fundState();
+      // Future fleet keys are part of the fleet state TOO, with their real
+      // balances: the operator funds them BEFORE they exist, so the page must
+      // show what has already arrived on them. The preview floor is
+      // FUND_COLD_PREVIEW, raised by the last plan's coldCount (the operator
+      // targeted N cold keepers → the state keeps showing them), and any
+      // further key with a NON-ZERO balance is included too — funded keys
+      // must never be invisible. Capped at 20 future keys.
+      const maxIndex = rows.reduce((m, r) => Math.max(m, r.keyIndex), 0);
+      const floor = Math.max(
+        Number(process.env.FUND_COLD_PREVIEW ?? 3),
+        Number(db.getMeta("fund_last_cold_count") ?? 0),
+      );
+      const future: {
+        name: string;
+        address: Address;
+        role: "cold";
+        pairs: 0;
+        balanceWei: string;
+        ratio: null;
+        exists: false;
+      }[] = [];
+      for (let i = maxIndex + 1; future.length < 20; i++) {
+        const address = keeperAddress(keeperMnemonic, i);
+        const balanceWei = await client.getBalance({ address });
+        if (balanceWei === 0n && future.length >= floor) break;
+        future.push({
+          name: keeperName(keeperPm2Prefix, i),
+          address,
+          role: "cold",
+          pairs: 0,
+          balanceWei: balanceWei.toString(),
+          ratio: null,
+          exists: false,
+        });
+      }
+      return { keepers: [...keepers, ...future] };
+    })
+    .post(
+      "/fund/plan",
+      async ({ body, set }) => {
+        let depositWei: bigint;
+        let coldAmountWei: bigint;
+        try {
+          depositWei = parseEther(String(body.amountMon));
+          coldAmountWei = parseEther(String(body.coldAmountMon));
+        } catch {
+          set.status = 400;
+          return { error: "amountMon / coldAmountMon must be decimal MON amounts (≤ 18 decimals)" };
+        }
+        if (depositWei === 0n && (body.coldCount === 0 || coldAmountWei === 0n)) {
+          set.status = 400;
+          return { error: "nothing to fund — set amountMon, or coldCount with coldAmountMon" };
+        }
+        if (!keeperMnemonic) {
+          set.status = 503;
+          return { error: "KEEPER_MNEMONIC is not set on the server — /fund cannot derive keeper addresses" };
+        }
+        const { keepers, rows } = await fundState();
+        // the ratio water-fill over keepers WITH pairs (0-pair keepers have
+        // ratio ∞ and are funded separately, below — keeper/fund.ts)
+        const { transfers, unusedWei } = distributeDeposit(
+          keepers
+            .filter((k) => k.pairs > 0)
+            .map((k) => ({
+              name: k.name,
+              address: k.address,
+              pairs: k.pairs,
+              balanceWei: BigInt(k.balanceWei),
+            })),
+          depositWei,
+        );
+        // cold pre-funding: the current 0-pair keeper(s) first, then future
+        // fleet keys (fundable BEFORE the manager spawns them)
+        if (body.coldCount > 0 && coldAmountWei > 0n) {
+          for (const t of coldTargets({
+            mnemonic: keeperMnemonic,
+            prefix: keeperPm2Prefix,
+            existing: keepers.map((k, i) => ({ name: k.name, keyIndex: rows[i].keyIndex, pairs: k.pairs })),
+            count: body.coldCount,
+          })) {
+            transfers.push({
+              name: t.name,
+              address: t.address,
+              amountWei: coldAmountWei,
+              pairs: 0,
+              ratioBefore: null,
+              ratioAfter: null,
+              kind: "cold",
+              exists: t.exists,
+            });
+          }
+          // remember how many cold keepers the operator targets — the state
+          // endpoint keeps previewing at least that many future keys
+          db.setMeta("fund_last_cold_count", String(body.coldCount));
+        }
+        return {
+          transfers: transfers.map((t) => ({ ...t, amountWei: t.amountWei.toString() })),
+          totalWei: transfers.reduce((s, t) => s + t.amountWei, 0n).toString(),
+          depositWei: depositWei.toString(),
+          coldWei: (coldAmountWei * BigInt(body.coldCount)).toString(),
+          unusedWei: unusedWei.toString(),
+        };
+      },
+      {
+        body: t.Object({
+          amountMon: t.Number({ minimum: 0 }),
+          coldCount: t.Number({ minimum: 0, maximum: 20, multipleOf: 1, default: 0 }),
+          coldAmountMon: t.Number({ minimum: 0, default: 0 }),
+        }),
+      },
+    )
+
     // ── static UI + 404 (optional, for VPS deployments) ────────────────────
     .all("*", async ({ request, path, set }) => {
       if (request.method === "GET" && staticDir) {
@@ -512,6 +667,37 @@ export function buildApp({
       set.status = 404;
       return { error: "not found" };
     });
+
+  /** keeper rows + pair counts + HD-derived addresses + chain balances — the
+   * shared feed for GET /fund and POST /fund/plan. */
+  async function fundState() {
+    const rows = db.listKeepers();
+    const pairs = db.listPairs();
+    const keepers: {
+      name: string;
+      address: Address;
+      role: "cold" | "hot";
+      pairs: number;
+      balanceWei: string;
+      ratio: string | null;
+      exists: boolean;
+    }[] = [];
+    for (const row of rows) {
+      const address = keeperAddress(keeperMnemonic, row.keyIndex);
+      const count = pairs.filter((p) => p.keeper === row.name).length;
+      const balanceWei = await client.getBalance({ address });
+      keepers.push({
+        name: row.name,
+        address,
+        role: row.role,
+        pairs: count,
+        balanceWei: balanceWei.toString(),
+        ratio: count > 0 ? formatRatio(balanceWei, count) : null,
+        exists: true,
+      });
+    }
+    return { keepers, rows };
+  }
 
   /** shared POST/DELETE enrollment logic (vault must be the canonical pair,
    * and the delegator must have signed the exact op + pair) */
@@ -586,6 +772,11 @@ async function main() {
   const chainId = await provider.client.getChainId();
   const geometry = geometryFor(chainId);
   const db = openDb(process.env.KEEPER_DB ?? new URL("./keeper-db.sqlite", import.meta.url).pathname);
+  // the fleet mnemonic for /fund (keeper address derivation) — the manager's
+  // KEEPER_MNEMONIC, same localnet fallback (keeper/keys.ts)
+  const keeperMnemonic =
+    process.env.KEEPER_MNEMONIC?.trim() ||
+    (NETWORK === Network.MonadLocalnet ? HARDIHAT_MNEMONIC : "");
 
   console.log(`\n═══ monad-auto-restake server (elysia) ═══`);
   console.log(`network ${NETWORK} · chain id ${chainId} · rpc ${rpcUrls.join(", ")}`);
@@ -599,8 +790,18 @@ async function main() {
   console.log(`rpc proxy → ${RPC_PROXY_URLS}`);
   console.log(`enrollment db ${process.env.KEEPER_DB ?? "scripts/backend/keeper-db.sqlite"}`);
   if (STATIC_DIR) console.log(`static UI ${STATIC_DIR}`);
+  console.log(`fund page ${keeperMnemonic ? "enabled" : "DISABLED — set KEEPER_MNEMONIC for /fund"}`);
 
-  const app = buildApp({ provider, signer, rpcUrl: RPC_PROXY_URLS, db, chainId, geometry });
+  const app = buildApp({
+    provider,
+    signer,
+    rpcUrl: RPC_PROXY_URLS,
+    db,
+    chainId,
+    geometry,
+    keeperMnemonic,
+    keeperPm2Prefix: process.env.KEEPER_PM2_PREFIX ?? "restake-keeper",
+  });
   app.listen({ port: PORT, hostname: "0.0.0.0" });
   console.log(`listening on http://0.0.0.0:${PORT} · docs http://localhost:${PORT}/swagger\n`);
 }

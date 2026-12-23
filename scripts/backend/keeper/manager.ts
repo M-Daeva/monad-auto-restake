@@ -61,6 +61,7 @@ import { loadAdminSigner } from "../signer.node";
 import { getRpcList } from "../utils";
 import { openDb, type KeeperDb, type KeeperRow } from "./db";
 import { FALLBACK_BPS, geometryFor, measureCadence } from "./geometry";
+import { HARDIHAT_MNEMONIC, keeperName } from "./keys";
 import {
   allocateNewPair,
   coldKeepersWithPairs,
@@ -74,8 +75,6 @@ import {
 
 const ROOT = path.resolve(import.meta.dirname, "../../..");
 const DEFAULT_DB = path.join(ROOT, "scripts/backend/keeper-db.sqlite");
-/** the solonet dev mnemonic — its accounts are public dev keys (D4) */
-const HARDIHAT_MNEMONIC = "test test test test test test test test test test test junk";
 
 const DB_PATH = process.env.KEEPER_DB ?? DEFAULT_DB;
 const NETWORK = (process.env.KEEPER_NETWORK as Network) ?? Network.MonadLocalnet;
@@ -111,8 +110,6 @@ function keeperPrivateKey(mnemonic: string, index: number): Hex {
   if (!key) throw new Error(`no private key for keeper index ${index}`);
   return bytesToHex(key);
 }
-
-const keeperName = (index: number) => `${PM2_PREFIX}-${index}`;
 
 // ── pm2 (promisified) ─────────────────────────────────────────────────────────
 
@@ -394,7 +391,7 @@ function nextKeyIndex(db: KeeperDb): number {
 /** Creates (upserts) and spawns a fresh cold keeper under pm2; returns its row. */
 async function spawnColdKeeper(db: KeeperDb, lastKeys: Map<string, Hex>): Promise<KeeperRow> {
   const index = nextKeyIndex(db);
-  const name = keeperName(index);
+  const name = keeperName(PM2_PREFIX, index);
   const keeper: KeeperRow = { name, keyIndex: index, role: "cold", everHot: false, spawnedAt: Date.now() };
   db.upsertKeeper(keeper);
   const key = keeperPrivateKey(MNEMONIC, index);
