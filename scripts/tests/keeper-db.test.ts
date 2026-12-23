@@ -180,3 +180,149 @@ describe("meta", () => {
     expect(db.getMeta("epoch_start_block")).toBe("12900");
   });
 });
+
+describe("retention (D18 — pruneCompoundLog)", () => {
+  /** claims + finishes rows, then ages them by hand (started_at is set at
+   * claim time; the test rewrites the column to simulate old data). */
+  const makeRows = () => {
+    db.addPair({ delegator: DELEGATOR, vault: VAULT, validatorId: 1 });
+    const pairId = db.listPairs()[0].id;
+    const finish = (bucket: string, epoch: number, gas: bigint, dur: number) => {
+      const claim = db.claimCompound({
+        pairId,
+        delegator: DELEGATOR,
+        vault: VAULT,
+        validatorId: 1,
+        bucket,
+        epoch: BigInt(epoch),
+        keeper: "restake-keeper-1",
+        staleMs: 300_000,
+      });
+      if (claim.outcome !== "won") throw new Error("expected won");
+      db.finishCompound(claim.id, {
+        txHash: "0x" + epoch.toString(16).padStart(64, "0"),
+        gasCostWei: gas,
+        durationMs: dur,
+        block: BigInt(epoch * 100),
+      });
+      return claim.id;
+    };
+    const age = (id: number, days: number) => {
+      // reach through to the raw driver to simulate old rows
+      db._raw
+        .prepare(`UPDATE compound_log SET started_at = ? WHERE id = ?`)
+        .run(Date.now() - days * 86_400_000, id);
+    };
+    const id1 = finish("epoch:1", 1, 1_000n, 500);
+    const id2 = finish("epoch:2", 2, 2_000n, 600);
+    const id3 = finish("epoch:3", 3, 4_000n, 700);
+    age(id1, 60); // 60 days old
+    age(id2, 45); // 45 days old
+    // id3 stays fresh
+    return { pairId, id3 };
+  };
+
+  it("aggregates old rows into compound_summary and deletes them, keeping fresh rows", () => {
+    const { id3 } = makeRows();
+    const result = db.pruneCompoundLog({ cutoffMs: Date.now() - 30 * 86_400_000, batch: 10 });
+    expect(result.pruned).toBe(2);
+    expect(result.remaining).toBe(2);
+
+    // the fresh row survives and anchors the interval gate
+    const pairId = db.listPairs()[0].id;
+    expect(db.lastDoneBlock(pairId)).toBe(300n); // id3's block (epoch 3 × 100)
+
+    // the billing statement: per (validator, epoch) with summed gas/duration
+    expect(db.listCompoundSummary()).toEqual([
+      { validatorId: 1, epoch: "1", count: 1, gasCostWei: 1_000n, durationMsSum: 500 },
+      { validatorId: 1, epoch: "2", count: 1, gasCostWei: 2_000n, durationMsSum: 600 },
+    ]);
+    void id3;
+  });
+
+  it("keeps the LATEST done row per pair even when it is past the cutoff", () => {
+    makeRows();
+    // cutoff = now → everything qualifies by age
+    const result = db.pruneCompoundLog({ cutoffMs: Date.now(), batch: 10 });
+    expect(result.pruned).toBe(2); // the two older rows
+    const pairId = db.listPairs()[0].id;
+    expect(db.lastDoneBlock(pairId)).toBe(300n); // the latest done row survives
+  });
+
+  it("respects the batch size and reports remaining work", () => {
+    makeRows();
+    const first = db.pruneCompoundLog({ cutoffMs: Date.now(), batch: 1 });
+    expect(first).toEqual({ pruned: 1, remaining: 1 });
+    const second = db.pruneCompoundLog({ cutoffMs: Date.now(), batch: 1 });
+    expect(second).toEqual({ pruned: 1, remaining: 1 });
+    const third = db.pruneCompoundLog({ cutoffMs: Date.now(), batch: 1 });
+    expect(third).toEqual({ pruned: 0, remaining: 0 });
+  });
+
+  it("sums multiple rows of the same (validator, epoch) into one summary row", () => {
+    // two old rows of epoch 1 (different claim buckets — sub-epoch intervals),
+    // plus a fresh epoch-2 row that survives as latest-done
+    db.addPair({ delegator: DELEGATOR, vault: VAULT, validatorId: 1 });
+    const pairId = db.listPairs()[0].id;
+    const finish = (bucket: string, epoch: number, gas: bigint, dur: number) => {
+      const claim = db.claimCompound({
+        pairId,
+        delegator: DELEGATOR,
+        vault: VAULT,
+        validatorId: 1,
+        bucket,
+        epoch: BigInt(epoch),
+        keeper: "restake-keeper-1",
+        staleMs: 300_000,
+      });
+      if (claim.outcome !== "won") throw new Error("expected won");
+      db.finishCompound(claim.id, {
+        txHash: "0x" + epoch.toString(16).padStart(64, "0"),
+        gasCostWei: gas,
+        durationMs: dur,
+        block: BigInt(epoch * 100),
+      });
+      return claim.id;
+    };
+    const idA = finish("epoch:1", 1, 1_000n, 500);
+    const idB = finish("win:2", 1, 2_000n, 600); // same epoch, sub-epoch window
+    const idC = finish("epoch:2", 2, 4_000n, 700);
+    db._raw.prepare(`UPDATE compound_log SET started_at = ? WHERE id = ?`).run(Date.now() - 60 * 86_400_000, idA);
+    db._raw.prepare(`UPDATE compound_log SET started_at = ? WHERE id = ?`).run(Date.now() - 60 * 86_400_000, idB);
+
+    const result = db.pruneCompoundLog({ cutoffMs: Date.now() - 30 * 86_400_000, batch: 10 });
+    expect(result.pruned).toBe(2);
+
+    const summary = db.listCompoundSummary();
+    expect(summary.length).toBe(1); // both rows grouped under epoch 1
+    expect(summary[0]).toEqual({
+      validatorId: 1,
+      epoch: "1",
+      count: 2,
+      gasCostWei: 3_000n, // 1_000 + 2_000
+      durationMsSum: 1_100, // 500 + 600
+    });
+    void idC;
+  });
+
+  it("does not aggregate failed rows (only successes are billable, V1 semantics)", () => {
+    db.addPair({ delegator: DELEGATOR, vault: VAULT, validatorId: 1 });
+    const pairId = db.listPairs()[0].id;
+    const claim = db.claimCompound({
+      pairId,
+      delegator: DELEGATOR,
+      vault: VAULT,
+      validatorId: 1,
+      bucket: "epoch:1",
+      epoch: 1n,
+      keeper: "restake-keeper-1",
+      staleMs: 300_000,
+    });
+    if (claim.outcome !== "won") throw new Error("expected won");
+    db.failCompound(claim.id, "reverted");
+    const result = db.pruneCompoundLog({ cutoffMs: Date.now(), batch: 10 });
+    expect(result.pruned).toBe(1); // deleted without aggregation
+    expect(db.listCompoundSummary()).toEqual([]);
+    expect(db.recentDurations(10)).toEqual([]);
+  });
+});

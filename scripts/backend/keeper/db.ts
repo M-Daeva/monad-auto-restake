@@ -70,9 +70,25 @@ export interface KeeperDb {
   hasFreshInFlight(pairId: number, staleMs: number): boolean;
   lastDoneBlock(pairId: number): bigint;
   recentDurations(limit: number): number[];
+  /**
+   * Retention (D18): aggregates compound_log rows older than `cutoffMs` into
+   * compound_summary and deletes them, at most `batch` rows per call.
+   * The LATEST done row of every pair is always kept (the interval gate's
+   * lastDoneBlock anchor), as are rows newer than the cutoff. Failed and
+   * in-flight rows age out without aggregation (only successes are billable,
+   * matching V1 FEE-CLAIM semantics). Runs inside a transaction; callers loop
+   * while `remaining === batch`.
+   */
+  pruneCompoundLog(args: { cutoffMs: number; batch: number }): { pruned: number; remaining: number };
+  /** The retention aggregates — the per-validator per-epoch billing statement
+   * that survives pruning (funding V2 reads this). */
+  listCompoundSummary(): CompoundSummaryRow[];
   getMeta(key: string): string | null;
   setMeta(key: string, value: string): void;
   close(): void;
+  /** Escape hatch for manual ops and tests (e.g. aging rows past the retention
+   * cutoff) — the raw driver handle, no normalization. */
+  _raw: { exec(sql: string): void; prepare(sql: string): StmtLike };
 }
 
 export interface PairRow {
@@ -96,6 +112,14 @@ export type ClaimOutcome =
   | { outcome: "won"; id: number }
   | { outcome: "in-flight"; id: number }
   | { outcome: "settled"; status: "done" | "failed" };
+
+export interface CompoundSummaryRow {
+  validatorId: number;
+  epoch: string;
+  count: number;
+  gasCostWei: bigint;
+  durationMsSum: number;
+}
 
 interface DriverLike {
   exec(sql: string): void;
@@ -214,6 +238,20 @@ CREATE TABLE IF NOT EXISTS compound_log (
   UNIQUE(pair_id, bucket)
 );
 CREATE INDEX IF NOT EXISTS idx_compound_pair ON compound_log(pair_id, id);
+
+-- Retention aggregates (D18): when raw compound_log rows age past the
+-- retention window they are summarized here — per (validator, epoch): count,
+-- gas total, duration sum — and deleted. This is the billing statement that
+-- survives pruning (funding V2); it grows with validators × epochs, not with
+-- pairs × compounds (~MBs/year vs ~100GB/year raw at 100k pairs).
+CREATE TABLE IF NOT EXISTS compound_summary (
+  validator_id INTEGER NOT NULL,
+  epoch TEXT NOT NULL,
+  count INTEGER NOT NULL,
+  gas_cost_wei TEXT NOT NULL,
+  duration_ms_sum INTEGER NOT NULL,
+  UNIQUE(validator_id, epoch)
+);
 
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -381,6 +419,92 @@ export function openDb(path: string): KeeperDb {
       return rows.map((r) => Number(r.duration_ms));
     },
 
+    pruneCompoundLog({ cutoffMs, batch }) {
+      // candidates: rows past the cutoff, EXCLUDING each pair's latest done
+      // row (the interval-gate anchor must survive pruning)
+      const candidates = db.prepare(
+        `SELECT id, validator_id, epoch, gas_cost_wei, duration_ms, status
+         FROM compound_log
+         WHERE started_at < ?
+           AND NOT (status = 'done' AND id = (
+             SELECT MAX(c2.id) FROM compound_log c2
+             WHERE c2.pair_id = compound_log.pair_id AND c2.status = 'done'
+           ))
+         ORDER BY id LIMIT ?`,
+      ).all(cutoffMs, batch) as Record<string, unknown>[];
+      if (candidates.length === 0) return { pruned: 0, remaining: 0 };
+
+      db.exec("BEGIN");
+      try {
+        // aggregate in JS: gas sums are BigInt (SQLite INTEGER would overflow
+        // at 100k-pair scale — 5.6e21 wei ≫ 2^63)
+        const sums = new Map<
+          string,
+          { validatorId: number; epoch: string; count: number; gas: bigint; duration: number }
+        >();
+        for (const row of candidates) {
+          if (row.status === "done" && typeof row.gas_cost_wei === "string") {
+            const key = `${row.validator_id}:${row.epoch}`;
+            const s = sums.get(key) ?? {
+              validatorId: Number(row.validator_id),
+              epoch: String(row.epoch),
+              count: 0,
+              gas: 0n,
+              duration: 0,
+            };
+            s.count += 1;
+            s.gas += BigInt(row.gas_cost_wei);
+            s.duration += Number(row.duration_ms ?? 0);
+            sums.set(key, s);
+          }
+        }
+        for (const s of sums.values()) {
+          const existing = db.prepare(
+            `SELECT count, gas_cost_wei, duration_ms_sum FROM compound_summary
+             WHERE validator_id = ? AND epoch = ?`,
+          ).get(s.validatorId, s.epoch) as Record<string, unknown> | undefined;
+          db.prepare(
+            `INSERT INTO compound_summary (validator_id, epoch, count, gas_cost_wei, duration_ms_sum)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(validator_id, epoch) DO UPDATE SET
+               count = excluded.count,
+               gas_cost_wei = excluded.gas_cost_wei,
+               duration_ms_sum = excluded.duration_ms_sum`,
+          ).run(
+            s.validatorId,
+            s.epoch,
+            s.count + Number(existing?.count ?? 0),
+            (s.gas + BigInt(String(existing?.gas_cost_wei ?? "0"))).toString(),
+            s.duration + Number(existing?.duration_ms_sum ?? 0),
+          );
+        }
+
+        const placeholders = candidates.map(() => "?").join(",");
+        const deleted = db.prepare(
+          `DELETE FROM compound_log WHERE id IN (${placeholders})`,
+        ).run(...candidates.map((c) => c.id));
+        db.exec("COMMIT");
+        return { pruned: deleted.changes, remaining: candidates.length };
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    },
+
+    listCompoundSummary() {
+      const rows = db.prepare(
+        `SELECT validator_id, epoch, count, gas_cost_wei, duration_ms_sum
+         FROM compound_summary ORDER BY validator_id, epoch`,
+      ).all() as Record<string, unknown>[];
+      return rows.map((r) => ({
+        validatorId: Number(r.validator_id),
+        epoch: String(r.epoch),
+        count: Number(r.count),
+        gasCostWei: BigInt(String(r.gas_cost_wei)),
+        durationMsSum: Number(r.duration_ms_sum),
+      }));
+    },
+
     getMeta(key) {
       const row = db.prepare(`SELECT value FROM meta WHERE key = ?`).get(key) as
         | Record<string, unknown>
@@ -397,5 +521,7 @@ export function openDb(path: string): KeeperDb {
     close() {
       db.close();
     },
+
+    _raw: db,
   };
 }

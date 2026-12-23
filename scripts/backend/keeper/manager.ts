@@ -42,6 +42,14 @@
 //   KEEPER_PM2_PREFIX         keeper pm2 app name prefix (default "restake-keeper")
 //   KEEPER_FUND_TOPUP_MON     localnet keeper balance floor (default 20)
 //   KEEPER_FUND_AMOUNT_MON    localnet top-up amount (default 100)
+//   KEEPER_LOG_RETAIN_DAYS    raw compound_log retention window (default 30);
+//                             older rows are aggregated into compound_summary
+//                             (per validator per epoch — the billing statement
+//                             that survives pruning) and deleted. The latest
+//                             done row per pair always survives (interval gate).
+//   KEEPER_PRUNE_BATCH        rows per prune batch (default 5_000)
+//   KEEPER_PRUNE_BUDGET       batches per retention pass (default 4)
+//   KEEPER_PRUNE_INTERVAL_MS  how often the pass runs (default 3_600_000)
 //   MANAGER_INTERVAL_MS       reconcile interval (default 10_000)
 //   MONAD_*_RPC_URLS          RPC list (passed through to keepers)
 import path from "node:path";
@@ -83,6 +91,13 @@ const FUND_TOPUP_MON = Number(process.env.KEEPER_FUND_TOPUP_MON ?? 20);
 const FUND_AMOUNT_MON = Number(process.env.KEEPER_FUND_AMOUNT_MON ?? 100);
 const INTERVAL_MS = Number(process.env.MANAGER_INTERVAL_MS ?? 10_000);
 const EPOCH_GEOMETRY_OVERRIDE = Number(process.env.KEEPER_EPOCH_LENGTH ?? 0);
+// retention (D18): raw compound_log rows older than this age into
+// compound_summary aggregates and are deleted (the latest done row per pair
+// always survives — it anchors the interval gate)
+const LOG_RETAIN_DAYS = Number(process.env.KEEPER_LOG_RETAIN_DAYS ?? 30);
+const PRUNE_BATCH = Number(process.env.KEEPER_PRUNE_BATCH ?? 5_000);
+const PRUNE_BUDGET = Number(process.env.KEEPER_PRUNE_BUDGET ?? 4);
+const PRUNE_INTERVAL_MS = Number(process.env.KEEPER_PRUNE_INTERVAL_MS ?? 3_600_000);
 
 /** HD key for keeper index n (the fleet mnemonic, NOT the admin seed);
  * viem path m/44'/60'/0'/0/<n> — the design note's derivation. */
@@ -187,6 +202,7 @@ async function main() {
     setCadence: (c) => (cadence = c),
     lastKeys: new Map<string, Hex>(), // keeper name → private key (no re-derive per loop)
     lastMaxPairs: null,
+    lastPruneAt: 0,
   };
 
   for (;;) {
@@ -209,6 +225,8 @@ interface ReconcileDeps {
   lastKeys: Map<string, Hex>;
   /** last measured max-pairs estimate (null = not yet computed) — change logging */
   lastMaxPairs: number | null;
+  /** wall clock of the last retention pass (0 = run on the first reconcile) */
+  lastPruneAt: number;
 }
 
 async function reconcile(
@@ -346,6 +364,21 @@ async function reconcile(
         await waitForBalanceVisibility(provider.client, BigInt(receipt.blockNumber));
         l(`funded ${keeper.name} (${address}) +${FUND_AMOUNT_MON} MON (had ${formatEther(balance)})`);
       }
+    }
+  }
+
+  // ── 8. retention (D18): age raw compound_log rows into summary aggregates ──
+  if (Date.now() - deps.lastPruneAt >= PRUNE_INTERVAL_MS) {
+    deps.lastPruneAt = Date.now();
+    const cutoffMs = Date.now() - LOG_RETAIN_DAYS * 86_400_000;
+    let total = 0;
+    for (let b = 0; b < PRUNE_BUDGET; b++) {
+      const result = db.pruneCompoundLog({ cutoffMs, batch: PRUNE_BATCH });
+      total += result.pruned;
+      if (result.remaining < PRUNE_BATCH) break; // exhausted the candidates
+    }
+    if (total > 0) {
+      l(`retention: pruned ${total} compound_log rows older than ${LOG_RETAIN_DAYS} days (aggregated into compound_summary)`);
     }
   }
 }

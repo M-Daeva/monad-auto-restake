@@ -258,6 +258,16 @@ sum(pairs over hot keepers) < delete_threshold × max_pairs × (hot_count − 1)
 
 **Localnet parity.** The manager runs under pm2 locally too (`ecosystem.local.config.cjs`) — the fleet spawn/allocate/dissolve loop is exercised on localnet exactly as on the VPS.
 
+**Per-pair scheduling (D18, built 2026-12-23).** The keeper does NOT poll every pair every loop (at 100k pairs that is ~50k RPC calls/s against the RPC fleet). Each pair is checked only when due:
+
+- after a compound attempt → next check at `block + minIntervalBlocks` (sub-epoch intervals) or at the next epoch boundary (default once-per-epoch),
+- epoch/interval skips (delay-window, too-close-to-boundary, already-compounded, below-interval) → next boundary,
+- transient-state skips (dust, stake, config, reserve, warm-up) → retry after `KEEPER_RETRY_BLOCKS` (default epochLength/2 — bounds the latency of user state changes like unpause/re-delegation to half an epoch).
+
+The load drops from ~1,500 checks per pair per epoch (10 s polling over a 4h12m epoch) to ~1–2, and scheduled-out pairs cost zero RPC. The atomic claim still arbitrates any overlap (two keepers can both consider a pair due).
+
+**Retention (D18, built 2026-12-23).** `compound_log` is the only unbounded table: at 100k pairs it grows ~208M rows/year (~50–100 GB raw). The manager prunes it: rows older than `KEEPER_LOG_RETAIN_DAYS` (default 30) are aggregated into **`compound_summary`** — per (validator, epoch): count, gas total (BigInt-safe TEXT arithmetic), duration sum — and deleted, in bounded batches per pass. The latest `done` row per pair always survives (it anchors the interval gate); failed/in-flight rows age out without aggregation (only successes are billable, matching V1 FEE-CLAIM). The summary table grows with validators × epochs (MBs/year) and is the billing statement that survives pruning — funding V2 reads it.
+
 ---
 
 ## 5. `CompoundFunding` (keeper fee escrow)

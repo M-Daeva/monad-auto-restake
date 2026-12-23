@@ -32,8 +32,10 @@ KEEPER_NETWORK=MonadLocalnet
 KEEPER_INTERVAL_MS=10000
 # optional knobs: KEEPER_MAX_COMPOUNDS / KEEPER_RESERVE_MON / KEEPER_MIN_STAKE_MON /
 # KEEPER_MARGIN_BLOCKS / KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY /
-# KEEPER_RETRY_MAX / KEEPER_RETRY_BACKOFF_MS / KEEPER_CLAIM_STALE_MS —
-# see keeper.ts header (KEEPER_MIN_STAKE_MON: min active stake to compound, default 5)
+# KEEPER_RETRY_MAX / KEEPER_RETRY_BACKOFF_MS / KEEPER_CLAIM_STALE_MS / KEEPER_RETRY_BLOCKS —
+# see keeper.ts header (KEEPER_MIN_STAKE_MON: min active stake to compound, default 5;
+# KEEPER_RETRY_BLOCKS: per-pair scheduling — re-check a skipped pair after N blocks,
+# default epochLength/2, D18)
 
 # ── RPC list (failover) — backend + keeper switch from a failed endpoint ─────
 # MONAD_LOCALNET_RPC_URLS=http://127.0.0.1:48080,http://127.0.0.1:48081     # comma-separated
@@ -55,6 +57,12 @@ KEEPER_DB=scripts/backend/keeper-db.sqlite
 # KEEPER_PM2_PREFIX=restake-keeper     # pm2 names the manager owns
 # KEEPER_FUND_TOPUP_MON=20             # localnet auto-funding floors
 # KEEPER_FUND_AMOUNT_MON=100
+# KEEPER_LOG_RETAIN_DAYS=30            # retention (D18): raw compound_log rows older
+#                                      # than this are aggregated into compound_summary
+#                                      # (per validator/epoch billing) and deleted
+# KEEPER_PRUNE_BATCH=5000              # rows per prune batch
+# KEEPER_PRUNE_BUDGET=4                # batches per retention pass
+# KEEPER_PRUNE_INTERVAL_MS=3600000     # how often the pass runs
 # MANAGER_INTERVAL_MS=10000
 
 # ── localnet (scripts/localnet.sh) ───────────────────────────────────────────

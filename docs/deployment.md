@@ -250,10 +250,11 @@ Keeper env knobs (all optional; set them in `.env-remote` or the pm2 env block):
 | `KEEPER_MAX_COMPOUNDS` | 0 (unlimited) | exit after N successful compounds (dry runs) |
 | `KEEPER_RETRY_MAX` / `KEEPER_RETRY_BACKOFF_MS` | 3 / 2000 | compound submit retries (transient failures only — §13) |
 | `KEEPER_CLAIM_STALE_MS` | 300000 | takeover of a crashed keeper's in-flight claim |
+| `KEEPER_RETRY_BLOCKS` | epochLength/2 | per-pair scheduling (D18): re-check a skipped pair after N blocks |
 | `KEEPER_DB` | `scripts/backend/keeper-db.sqlite` | the shared SQLite DB (server + manager + keepers) |
 | `KEEPER_EPOCH_LENGTH` / `KEEPER_EPOCH_DELAY` | per chain id | override epoch geometry |
 
-Fleet knobs (the manager; see §13 and `manager.ts` header): `KEEPER_MNEMONIC` (required off-localnet), `KEEPER_MAX_PAIRS` (0 = measured), `KEEPER_MAX_PAIRS_FLOOR`/`_CEIL` (100/4000), `KEEPER_UTILIZATION` (0.5), `KEEPER_DELETE_THRESHOLD` (0.75), `KEEPER_PM2_PREFIX`, `MANAGER_INTERVAL_MS`.
+Fleet knobs (the manager; see §13 and `manager.ts` header): `KEEPER_MNEMONIC` (required off-localnet), `KEEPER_MAX_PAIRS` (0 = measured), `KEEPER_MAX_PAIRS_FLOOR`/`_CEIL` (100/4000), `KEEPER_UTILIZATION` (0.5), `KEEPER_DELETE_THRESHOLD` (0.75), `KEEPER_PM2_PREFIX`, `KEEPER_LOG_RETAIN_DAYS` (30 — D18 retention: older `compound_log` rows aggregate into `compound_summary` and are deleted), `KEEPER_PRUNE_BATCH`/`_BUDGET`/`_INTERVAL_MS`, `MANAGER_INTERVAL_MS`.
 
 Every successful compound logs a `FEE-CLAIM (V1, off-chain)` line — validator, delegator, vault, epoch, gas × fee per gas — and records the same in `compound_log`, which is the queryable billing statement (keep the DB; §12 backups).
 
@@ -295,7 +296,7 @@ cast wallet import --mnemonic "<KEEPER_MNEMONIC>" --derivation-path "m/44'/60'/0
 cast balance 0x<derived> --rpc-url https://testnet-rpc.monad.xyz
 ```
 
-**Resilience.** Keepers crash → pm2 `autorestart` (the manager spawns them with it). The manager crashes → pm2 restarts it; meanwhile keepers keep compounding their current assignments. RPC trouble → every process fails over across `MONAD_TESTNET_RPC_URLS` (comma-separated list; unhealthy endpoints are re-probed every 60 s), and compound submits retry transient failures with backoff (`KEEPER_RETRY_MAX`, default 3 — deterministic reverts are never retried).
+**Resilience.** Keepers crash → pm2 `autorestart` (the manager spawns them with it). The manager crashes → pm2 restarts it; meanwhile keepers keep compounding their current assignments. RPC trouble → every process fails over across `MONAD_TESTNET_RPC_URLS` (comma-separated list; unhealthy endpoints are re-probed every 60 s), and compound submits retry transient failures with backoff (`KEEPER_RETRY_MAX`, default 3 — deterministic reverts are never retried). Private RPC keys (Alchemy etc.) just go in that list: `MONAD_TESTNET_RPC_URLS=https://monad-testnet.g.alchemy.com/v2/<key>,…` — per-pair scheduling (D18) keeps the request volume tiny, so a free tier goes far; if an endpoint 429s, the fleet rotates to the next one and re-probes, so upgrade to a paid tier only when the list as a whole starts throttling.
 
 **Localnet (pm2 too — the D17 requirement).** Local testing uses the same process shape as the VPS:
 

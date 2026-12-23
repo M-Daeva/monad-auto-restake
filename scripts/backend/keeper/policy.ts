@@ -152,3 +152,38 @@ export function decide(
 
   return { action: "compound", reason: "ok" };
 }
+
+/**
+ * Per-pair scheduling (D18): the keeper no longer polls every pair every
+ * loop — it checks a pair only when due, and this function computes when to
+ * check it NEXT after a skip decision. The RPC load drops from ~1,500 checks
+ * per pair per epoch (10 s polling over a 4h12m epoch) to ~1–2.
+ *
+ *   • epoch/interval skips (delay-window, too-close-to-boundary,
+ *     already-compounded-this-epoch, below-interval) → the pair becomes
+ *     relevant at the NEXT BOUNDARY (a fresh epoch).
+ *   • every other skip (dust, stake, config, reserve, warm-up — transient
+ *     states) → retry after `retryBlocks` (the keeper passes
+ *     epochLength / 2 by default, bounding the latency of user state changes
+ *     like unpause/re-delegation to half an epoch).
+ *
+ * After a compound attempt (success OR failure) the caller schedules the
+ * next check itself: `block + minIntervalBlocks` for sub-epoch intervals,
+ * otherwise the next boundary. The claim table still arbitrates any overlap.
+ */
+export function nextDueBlock(
+  decision: GateDecision,
+  epoch: EpochInfo,
+  retryBlocks: bigint,
+): bigint {
+  const boundary = epoch.epochStartBlock + BigInt(epoch.epochLength);
+  switch (decision.reason) {
+    case "delay-window":
+    case "too-close-to-boundary":
+    case "already-compounded-this-epoch":
+    case "below-interval":
+      return boundary;
+    default:
+      return epoch.block + retryBlocks;
+  }
+}

@@ -40,6 +40,9 @@
 //   KEEPER_RETRY_MAX        compound submit attempts (default 3; transient errors only)
 //   KEEPER_RETRY_BACKOFF_MS backoff base between attempts (default 2_000)
 //   KEEPER_CLAIM_STALE_MS   take over an in-flight claim older than this (default 300_000)
+//   KEEPER_RETRY_BLOCKS     per-pair scheduling (D18): after a non-epoch skip,
+//                           re-check the pair after this many blocks
+//                           (default epochLength / 2)
 //
 //   Restake interval: each pair's min-interval gate is driven by the user's
 //   on-chain restakeIntervalSeconds (read from the vault) × the measured block
@@ -69,7 +72,7 @@ import { loadAdminSigner } from "../signer.node";
 import { getRpcList } from "../utils";
 import { openDb, type KeeperDb } from "./db";
 import { FALLBACK_BPS, geometryFor, measureCadence } from "./geometry";
-import { decide, DEFAULT_POLICY, type PairState } from "./policy";
+import { decide, DEFAULT_POLICY, nextDueBlock, type PairState } from "./policy";
 import { isNoRetryError, SubmitExhaustedError, submitWithRetry } from "./submit";
 
 const ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -205,6 +208,15 @@ async function main() {
   // epoch anchor: persist across restarts via DB meta (the old state file's job)
   let epochStartBlock = BigInt(db.getMeta(META_EPOCH_START) ?? 0);
 
+  // per-pair scheduling (D18): pairId → the block it is next checked at.
+  // Empty on boot → everything is due once (a full sweep), then the schedule
+  // converges. Pairs that are not due cost ZERO RPC this pass.
+  const due = new Map<number, bigint>();
+  const retryBlocks =
+    Number(process.env.KEEPER_RETRY_BLOCKS ?? 0) > 0
+      ? BigInt(process.env.KEEPER_RETRY_BLOCKS ?? 0)
+      : BigInt(Math.max(1, Math.floor(epochLength / 2)));
+
   for (;;) {
     const block = await provider.client.getBlockNumber();
     const blockTs = (await provider.client.getBlock()).timestamp;
@@ -217,6 +229,7 @@ async function main() {
       db.setMeta(META_EPOCH_START, epochStartBlock.toString());
     }
 
+    const boundaryBlock = epochStartBlock + BigInt(epochLength);
     const epochInfo = {
       epoch,
       inDelay,
@@ -234,6 +247,9 @@ async function main() {
     }
 
     for (const row of pairs) {
+      // scheduled out? zero RPC until due (policy.ts nextDueBlock)
+      if ((due.get(row.id) ?? 0n) > block) continue;
+
       const validatorId = BigInt(row.validatorId);
       const vault = row.vault as Address;
       const delegator = row.delegator as Address;
@@ -275,6 +291,7 @@ async function main() {
       if (decision.action === "skip") {
         l(`skip ${key}: ${decision.reason}` +
           ` (epoch ${epoch}${inDelay ? " delay" : ""} · unclaimed ${formatEther(pair.unclaimedRewards)} MON)`);
+        due.set(row.id, nextDueBlock(decision, epochInfo, retryBlocks));
         continue;
       }
 
@@ -282,6 +299,7 @@ async function main() {
       // the interval-window boundary — see claimBucket)
       if (db.hasFreshInFlight(row.id, CLAIM_STALE_MS)) {
         l(`skip ${key}: claimed by another keeper`);
+        due.set(row.id, boundaryBlock); // the other keeper settles it this window
         continue;
       }
 
@@ -302,6 +320,7 @@ async function main() {
       });
       if (claim.outcome !== "won") {
         l(`skip ${key}: ${claim.outcome === "in-flight" ? "in-flight (other keeper)" : `settled ${claim.status} this window`}`);
+        due.set(row.id, boundaryBlock); // this window is taken — next window is the boundary
         continue;
       }
 
@@ -371,6 +390,13 @@ async function main() {
         // keep the claim row: it guards this window. A deterministic revert
         // (e.g. undelegated mid-flight) stays failed until the next window.
         db.failCompound(claim.id, message);
+      } finally {
+        // scheduling after the attempt (success OR failure): sub-epoch
+        // intervals re-check after their window; default pairs next epoch.
+        due.set(
+          row.id,
+          minIntervalBlocks > 0n ? block + minIntervalBlocks : boundaryBlock,
+        );
       }
 
       if (MAX_COMPOUNDS > 0 && compounds >= MAX_COMPOUNDS) {
