@@ -109,7 +109,8 @@ VPS_SSH=root@<ip> bash scripts/deploy-ui.sh
 ## 6. Processes (pm2)
 
 ```bash
-# edit paths in ecosystem.config.cjs first (server + keeper only — no chain entry)
+# edit paths in ecosystem.config.cjs first (server + manager only — the
+# keeper fleet is spawned BY the manager, no static keeper entries)
 pm2 delete all
 pm2 start ecosystem.config.cjs
 pm2 save && pm2 startup
@@ -118,12 +119,12 @@ pm2 logs restake-server
 
 | process | what it runs | notes |
 |---|---|---|
-| `restake-server` | `bun run server-elysia` | API + `/rpc` + static UI + swagger at `/swagger`; faucet disabled on testnet by design |
-| `restake-keeper` | `bun run keeper` | `KEEPER_NETWORK=MonadTestnet`; epoch geometry (50,000 blocks) built in |
+| `restake-server` | `bun run server-elysia` | API + `/rpc` + static UI + swagger at `/swagger`; faucet disabled on testnet by design; enrollment writes to the keeper SQLite DB |
+| `restake-manager` | `bun run keeper-manager` | reconciles the keeper fleet (D17): spawns/stops `restake-keeper-*` processes via the pm2 API, allocates pairs, estimates pairs-per-keeper from measured compound round trips |
 
-The server and keeper share `scripts/backend/keeper-enrollment.json` (and `keeper-state.json`) — run both from the repo root so the default paths line up. More than one keeper (sharding / failover): §13.
+The server, manager and keepers share one **SQLite DB** (`KEEPER_DB`, default `scripts/backend/keeper-db.sqlite`; WAL). The old `keeper-enrollment.json` / `keeper-state.json` files are **gone** (D17, no migration). The whole fleet story is §13.
 
-Enrollment mutations (`POST`/`DELETE /enrollment`) require the **delegator's EIP-712 signature** over the exact op + pair — the vault owner's wallet is the enrollment permission (see the `server-elysia.ts` header). The signature is checked before anything is written.
+Enrollment mutations (`POST`/`DELETE /enrollment`) require the **delegator's EIP-712 signature** over the exact op + pair — the vault owner's wallet is the enrollment permission (see the `server-elysia.ts` header). The signature is checked before anything is written; the pair lands in the DB unassigned and the manager hands it to a keeper.
 
 ## 7. TLS (Caddy)
 
@@ -223,19 +224,21 @@ The repo's demo scripts run the complete staking lifecycle against the real chai
    VALIDATOR_ID=282 bun run vault-demo    # VAULT_FUND_MON=20 VAULT_STAKE_MON=2 by default
    ```
 
-   The script prints the enrollment entry at the end. To leave the vault enrolled for the keeper instead of unstaking it:
+   The script prints the enrollment hint at the end. To leave the vault enrolled for the keeper instead of unstaking it:
 
    ```bash
    VALIDATOR_ID=282 VAULT_KEEP_DELEGATED=1 bun run vault-demo
-   # copy the printed enrollment entry into scripts/backend/keeper-enrollment.json
-   # (ssh edit — POST /enrollment needs the delegator's EIP-712 signature, which a
-   # demo script can't produce; the UI enable flow signs it)
+   # then enroll the printed pair through the UI's enable flow — POST /enrollment
+   # needs the delegator's EIP-712 signature, which a demo script can't produce
+   # (the UI enable flow signs it). The pair lands in the keeper DB; the manager
+   # assigns it to the fleet (§13). Localnet only: `bun run fleet-demo` does the
+   # whole enroll flow for a fresh key and is the repeatable fleet test.
    ```
 
 5. **Watch the keeper compound it.** The keeper log shows the gate decisions per pair and the compound confirmation (`✓ compounded … FEE-CLAIM …`). On testnet the keeper compounds any enrolled position with ≥ 5 MON active stake (`KEEPER_MIN_STAKE_MON`, D16) outside the delay window — use `VAULT_STAKE_MON=5` or more so the pair also passes the VPS keeper's min-stake gate.
 6. **Verify on the explorer.** The vault's stake on the validator's [MonadVision page](https://testnet.monadvision.com/validator/0xB906428D4Bd932C582A75b43B69AA4e8D12BE22A) (keyed by its listing address — it shows ID 282) grows by the compounded rewards; tx links: `https://testnet.monadscan.com/tx/<hash>`.
 
-Keeper env knobs (all optional; set them in the pm2 env block):
+Keeper env knobs (all optional; set them in `.env-remote` or the pm2 env block):
 
 | Var | Default | Meaning |
 |---|---|---|
@@ -245,10 +248,14 @@ Keeper env knobs (all optional; set them in the pm2 env block):
 | `KEEPER_MARGIN_BLOCKS` | 5 | don't compound within N blocks of the epoch boundary |
 | `KEEPER_COMPOUND_GAS` | 600000 | compoundFor gas limit (measured 559,047 on solonet) |
 | `KEEPER_MAX_COMPOUNDS` | 0 (unlimited) | exit after N successful compounds (dry runs) |
-| `KEEPER_ENROLLMENT` / `KEEPER_STATE` | repo paths | override the JSON locations |
+| `KEEPER_RETRY_MAX` / `KEEPER_RETRY_BACKOFF_MS` | 3 / 2000 | compound submit retries (transient failures only — §13) |
+| `KEEPER_CLAIM_STALE_MS` | 300000 | takeover of a crashed keeper's in-flight claim |
+| `KEEPER_DB` | `scripts/backend/keeper-db.sqlite` | the shared SQLite DB (server + manager + keepers) |
 | `KEEPER_EPOCH_LENGTH` / `KEEPER_EPOCH_DELAY` | per chain id | override epoch geometry |
 
-Every successful compound logs a `FEE-CLAIM (V1, off-chain)` line: validator, delegator, vault, epoch, gas × fee per gas. That is the validator's billing statement — keep the logs (they're also on the §12 backups list).
+Fleet knobs (the manager; see §13 and `manager.ts` header): `KEEPER_MNEMONIC` (required off-localnet), `KEEPER_MAX_PAIRS` (0 = measured), `KEEPER_MAX_PAIRS_FLOOR`/`_CEIL` (100/4000), `KEEPER_UTILIZATION` (0.5), `KEEPER_DELETE_THRESHOLD` (0.75), `KEEPER_PM2_PREFIX`, `MANAGER_INTERVAL_MS`.
+
+Every successful compound logs a `FEE-CLAIM (V1, off-chain)` line — validator, delegator, vault, epoch, gas × fee per gas — and records the same in `compound_log`, which is the queryable billing statement (keep the DB; §12 backups).
 
 ## 12. Staging checklist (collaborating validator)
 
@@ -268,42 +275,45 @@ Target: **cortex-validator-testnet, ID 282** on Monad testnet — MonadVision li
 - [ ] Explorer verification: txs verified on monadscan (delegate + configure receipts, 2026-12-21); vault stake visible + growing on the validator's MonadVision page pending activation (epoch 1803)
 - [ ] Unstake round trip from the UI (undelegate → wait → withdraw → withdrawTo) with the delegator's own wallet
 
-**Backups:** `keeper-enrollment.json`, `keeper-state.json`, the admin key (off the server), and the keeper logs (funding statements).
+**Backups:** the keeper SQLite DB (`keeper-db.sqlite*` — WAL sidecar files included), the admin key (off the server), and the keeper logs (funding statements — also queryable from `compound_log`).
 
-## 13. Running more than one keeper (sharding / failover)
+## 13. The keeper fleet (automatic scaling, D17)
 
-One keeper instance = one process + one pair of JSON files (`KEEPER_ENROLLMENT` / `KEEPER_STATE`). Everything else — the signer key, the policy knobs — is per-process env, so "more keepers" is just more pm2 entries, not new code. Two patterns:
+The old manual sharding (JSON files + jq + cron) is **gone**. One process — `restake-manager` — owns the fleet, running under pm2 itself (locally too: `ecosystem.local.config.cjs`; the manager spawns keepers through the pm2 API in exactly the same way on localnet and on the VPS).
 
-**Failover (HA).** A second keeper pointed at the SAME enrollment file but its OWN state file, kept stopped (`pm2 stop restake-keeper-2`). Start it when the primary dies and it takes over within one poll interval. The "already compounded this epoch" gate is per-state-file, so a fresh failover keeper may compound pairs the primary already did this epoch: harmless (the second call reverts or compounds zero — spec §8) but wasteful for that one epoch.
+**The scheme (hot/cold, the user's rule).** The fleet = N **hot** keepers (they have handled pairs) + exactly 1 **cold** keeper (never handled any — pre-spawned and running, so fleet growth never waits on a spawn: the new pair lands on the running cold keeper, which becomes hot, and a new cold keeper is spawned in the background; a failed spawn only degrades the cold invariant, never service).
 
-**Sharding (throughput).** One keeper compounds pairs sequentially, so a large enrollment set justifies splitting: N keepers, each with its own enrollment + state files, pairs partitioned across them. Partition by validator — one validator's pairs stay together, and the `FEE-CLAIM` lines per shard file are per-validator billing statements. The server writes only its own `KEEPER_ENROLLMENT` file, so shard files are split from it:
+- **Allocation:** each server-enrolled pair (unassigned in the DB) goes to the **hot keeper with the fewest pairs**. When every hot keeper is at `max_pairs_per_keeper`, the cold keeper absorbs it.
+- **Dissolve:** a hot keeper is removed when `sum(pairs over hot keepers) < KEEPER_DELETE_THRESHOLD × max_pairs × (hot_count − 1)` — the smallest hot keeper is dissolved and its pairs redistributed lowest-first. (Worked examples with max 4,000 / threshold 0.75 are asserted verbatim in `scripts/tests/keeper-fleet.test.ts`.)
+- **Atomic claims:** before submitting, a keeper inserts `(pair_id, bucket)` into `compound_log` (`ON CONFLICT DO NOTHING`) — only the winner proceeds, so double-compounding is impossible and pairs can be re-assigned between keepers at any time. A crashed keeper's in-flight claim is taken over after `KEEPER_CLAIM_STALE_MS`.
+- **Pairs per keeper — measured, not guessed:** the manager computes `max_pairs = epoch_seconds ÷ round_trip_EMA × KEEPER_UTILIZATION` (EMA over `compound_log.duration_ms`; clamps `KEEPER_MAX_PAIRS_FLOOR`..`KEEPER_MAX_PAIRS_CEIL`, defaults 100..4,000). A fixed `KEEPER_MAX_PAIRS` overrides the estimator.
+
+**Fleet keys.** Derived from a dedicated mnemonic — `KEEPER_MNEMONIC` in `.env-remote`, viem path `m/44'/60'/0'/0/<n>`. These are hot keys by definition, minimally funded. On localnet the hardhat dev mnemonic is the default and the manager **auto-funds** every fleet key from the admin account; on testnet/mainnet the manager never sends funds — derive the keys once and top each up at the faucet:
 
 ```bash
-jq '{pairs: [.pairs[] | select(.validatorId == 282)]}' keeper-enrollment.json > keeper-enrollment-282.json
+cast wallet import --mnemonic "<KEEPER_MNEMONIC>" --derivation-path "m/44'/60'/0'/0/0"  # key #0, repeat for n
+cast balance 0x<derived> --rpc-url https://testnet-rpc.monad.xyz
 ```
 
-New enrollments must be re-partitioned — a cron one-liner on the VPS is enough (the keeper live-reloads its file every loop).
+**Resilience.** Keepers crash → pm2 `autorestart` (the manager spawns them with it). The manager crashes → pm2 restarts it; meanwhile keepers keep compounding their current assignments. RPC trouble → every process fails over across `MONAD_TESTNET_RPC_URLS` (comma-separated list; unhealthy endpoints are re-probed every 60 s), and compound submits retry transient failures with backoff (`KEEPER_RETRY_MAX`, default 3 — deterministic reverts are never retried).
 
-**Never run two keepers over the SAME pairs concurrently** — each sees "not compounded this epoch" from its own state file, both submit, the loser burns gas (harmless on-chain — spec §8 INV-5 — one succeeds). Overlap is only the designed failover pattern, above.
+**Localnet (pm2 too — the D17 requirement).** Local testing uses the same process shape as the VPS:
 
-**Per-instance wallets:** the keeper signs with the ADMIN key (`loadAdminSigner`). The same key across instances works, but separate keys per instance keep gas balances and nonce management independent — `compoundFor` is permissionless, any funded key works. Give each keeper pm2 app its own `ENV_FILE` (e.g. `.env-keeper2` with its own `ADMIN_PRIVATE_KEY`), funded from the faucet.
-
-pm2 example — append to `ecosystem.config.cjs`:
-
-```js
-{
-  name: "restake-keeper-2",
-  script: "bun",
-  args: "run keeper",
-  cwd: "/root/monad-auto-restake",
-  autorestart: true,
-  restart_delay: 5000,
-  env: {
-    ENV_FILE: "/root/monad-auto-restake/.env-keeper2",
-    KEEPER_ENROLLMENT: "/root/monad-auto-restake/scripts/backend/keeper-enrollment-2.json",
-    KEEPER_STATE: "/root/monad-auto-restake/scripts/backend/keeper-state-2.json",
-  },
-},
+```bash
+bash scripts/localnet.sh start            # the chain
+pm2 start ecosystem.local.config.cjs      # restake-server + restake-manager
+pm2 logs                                  # fleet spawns, funding, compounds
+bun run fleet-demo                        # enroll a real pair end-to-end
+bun run fleet-demo-remove                 # opposite: remove a random pair
+pm2 delete all                            # teardown: pm2 stack FIRST …
+bash scripts/localnet.sh stop             # … then the chain (clears the keeper DB
+                                          # with it — pause/start preserve both)
 ```
 
-then `pm2 startOrReload ecosystem.config.cjs && pm2 save`. (`KEEPER_*` set in the pm2 env block beats the dotenv file — dotenv never overrides already-set vars.)
+The keeper SQLite DB is app state tied to the chain: `stop`'s genesis reset clears it automatically (`KEEPER_DB`-aware; it refuses while restake pm2 processes are still online — that's why the teardown order above is pm2 first). `pause` and `start` preserve the DB, including across WSL reboots (Docker volumes intact = chain state intact).
+
+Watching a keeper actually be DELETED (dissolve) needs the fleet below the trigger `sum < threshold × max × (hot − 1)` — with default knobs (max ≥ 100) a handful of localnet pairs never dissolves. Test it with the manager knobs (see `fleet-demo-remove.ts` header): restart the manager with `KEEPER_MAX_PAIRS=1 KEEPER_DELETE_THRESHOLD=2`, enroll two pairs, remove one.
+
+`pm2 save && pm2 startup` (§6) are **VPS-only boot-survival steps** — not part of localnet testing. On the dev machine they'd resurrect the pm2 stack on every boot against a chain that isn't running (solonet is Docker, not pm2-managed), so skip them locally; `pm2 cleardump` undoes an accidental `pm2 save`.
+
+(`KEEPER_*` set in the pm2 env block beats the dotenv file — dotenv never overrides already-set vars.)

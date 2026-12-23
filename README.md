@@ -33,7 +33,7 @@ flowchart LR
 | Path | What |
 |---|---|
 | `contracts/src/AutoCompoundVault.sol` | The vault contract (immutable, no upgrade path) |
-| `scripts/backend/` | Server (`server-elysia.ts`: API + `/rpc` proxy + static UI), keeper, demo scripts, tests |
+| `scripts/backend/` | Server (`server-elysia.ts`: API + `/rpc` proxy + static UI), keeper network (`keeper/`: policy, SQLite DB, pm2 fleet manager, retry/failover), demo scripts, tests |
 | `docs/` | Spec, validator-facing docs, deployment runbook (see below) |
 | `deploy/` | Caddyfile template for the VPS deployment |
 | `ui-dist/` | Staging area for the built UI (gitignored) |
@@ -49,16 +49,19 @@ git clone --recurse-submodules https://github.com/M-Daeva/monad-auto-restake
 cd monad-auto-restake
 bun install
 bun run build       # forge build + ABI codegen (first run downloads solc 0.8.30)
-bun run test-all    # 30 forge tests + 21 keeper-policy vitest cases
+bun run test-all    # 30 forge + 73 vitest cases; the keeper DB + fleet + retry +
+                    # server suites run under BOTH runtimes (Node → node:sqlite,
+                    # Bun → bun:sqlite, the production driver)
 ```
 
-Local run (localnet needs a Monad node in Docker — **8GB+ RAM**, so not on a small VPS):
+Local run (localnet needs a Monad node in Docker — **8GB+ RAM**, so not on a small VPS). The keeper fleet runs under pm2 locally exactly like on the VPS (D17):
 
 ```bash
-bun run localnet    # start the solonet chain (chain id 20143)
-cp env-example .env # local defaults: dev account, server on 8790
-bun run server-elysia
-bun run keeper
+bun run localnet                     # start the solonet chain (chain id 20143)
+cp env-example .env                  # local defaults: dev account, server on 8790
+pm2 start ecosystem.local.config.cjs # server + keeper manager (spawns the fleet)
+bun run fleet-demo                   # enroll a real pair end-to-end — then watch pm2 logs
+bun run fleet-demo-remove            # opposite: remove a random pair (tests keeper deletion)
 ```
 
 For a testnet deployment on a small VPS (the hosted demo setup): **`docs/deployment.md`** — the runbook actually used for the VPS, including pm2, Caddy/TLS, demo scripts, and the staging checklist.

@@ -362,8 +362,9 @@ async function main() {
 
   if (process.env.VAULT_KEEP_DELEGATED === "1") {
     l("\n8b. SKIPPED (VAULT_KEEP_DELEGATED=1) — vault left enabled for the keeper.");
-    l(`   enrollment entry: { "delegator": "${user.address}", "vault": "${vault}", "validatorId": ${VALIDATOR_ID} }`);
-    l(`   (scripts/backend/keeper-enrollment.json · then: bun run keeper)\n`);
+    l(`   enroll via the server (wallet-signed): POST /enrollment { "delegator": "${user.address}", "vault": "${vault}", "validatorId": ${VALIDATOR_ID} }`);
+    l(`   → the pair lands in the keeper DB (keeper-db.sqlite); the keeper manager`);
+    l(`   assigns it to the fleet (pm2 start ecosystem.local.config.cjs first)\n`);
     process.exit(0);
   }
 

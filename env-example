@@ -31,8 +31,31 @@ SERVER_STATIC_DIR="../monad-auto-restake-ui/dist"
 KEEPER_NETWORK=MonadLocalnet
 KEEPER_INTERVAL_MS=10000
 # optional knobs: KEEPER_MAX_COMPOUNDS / KEEPER_RESERVE_MON / KEEPER_MIN_STAKE_MON /
-# KEEPER_MARGIN_BLOCKS / KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY —
+# KEEPER_MARGIN_BLOCKS / KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY /
+# KEEPER_RETRY_MAX / KEEPER_RETRY_BACKOFF_MS / KEEPER_CLAIM_STALE_MS —
 # see keeper.ts header (KEEPER_MIN_STAKE_MON: min active stake to compound, default 5)
+
+# ── RPC list (failover) — backend + keeper switch from a failed endpoint ─────
+# MONAD_LOCALNET_RPC_URLS=http://127.0.0.1:48080,http://127.0.0.1:48081     # comma-separated
+# (defaults to MONAD_LOCALNET_RPC_URL above)
+
+# ── keeper fleet (D17 — scripts/backend/keeper/manager.ts) ──────────────────
+# The manager spawns/stops keepers under pm2 (hot/cold scheme) and shares this
+# SQLite DB with the server and the keepers. Enrollment lives in the DB — the
+# old keeper-enrollment.json / keeper-state.json files are gone (no migration).
+KEEPER_DB=scripts/backend/keeper-db.sqlite
+# KEEPER_MNEMONIC=                     # dedicated fleet mnemonic; on localnet the
+#                                      # hardhat dev mnemonic is the default
+# KEEPER_MAX_PAIRS=4000                # fixed override (default 0 = MEASURED: the
+#                                      # estimator derives it from compound round trips)
+# KEEPER_MAX_PAIRS_FLOOR=100           # estimator clamp
+# KEEPER_MAX_PAIRS_CEIL=4000           # estimator clamp
+# KEEPER_UTILIZATION=0.5               # estimator safety margin
+# KEEPER_DELETE_THRESHOLD=0.75         # dissolve: sum < threshold × max × (hot − 1)
+# KEEPER_PM2_PREFIX=restake-keeper     # pm2 names the manager owns
+# KEEPER_FUND_TOPUP_MON=20             # localnet auto-funding floors
+# KEEPER_FUND_AMOUNT_MON=100
+# MANAGER_INTERVAL_MS=10000
 
 # ── localnet (scripts/localnet.sh) ───────────────────────────────────────────
 # SOLONET_DIR=$HOME/dev/monad-solonet    # default; override if elsewhere

@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { bytesToHex, concatBytes, keccak256, type Hex } from "viem";
 import { NETWORK_CONFIG, Network } from "../common/config";
-import { getRpcFromEnv } from "./envs";
+import { getRpcFromEnv, getRpcListFromEnv } from "./envs";
 
 const scrypt = promisify(scryptCb) as (
   password: string | Buffer,
@@ -21,8 +21,18 @@ export function rootPath(dir: string): string {
   return path.resolve(import.meta.dirname, "../../", dir);
 }
 
+/** RPC LIST for a network: env (`<NETWORK>_RPC_URLS` / `<NETWORK>_RPC_URL`) or
+ * the chain's public default. Backend + keeper fail over across this list. */
+export function getRpcList(network: Network): string[] {
+  const urls = getRpcListFromEnv(network);
+  if (urls.length > 0) return urls;
+  const fallback = NETWORK_CONFIG[network].chain.rpcUrls.default.http[0];
+  return fallback ? [fallback] : [];
+}
+
+/** First RPC of the list (single-URL callers — demos and standalone tools). */
 export function getRpc(network: Network): string {
-  const url = getRpcFromEnv(network) ?? NETWORK_CONFIG[network].chain.rpcUrls.default.http[0];
+  const url = getRpcList(network)[0];
   if (!url) throw new Error(`No RPC url for ${network}`);
   return url;
 }

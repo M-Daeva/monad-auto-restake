@@ -66,10 +66,10 @@ flowchart LR
 **Components:**
 
 1. **`AutoCompoundVault`** — per-user vault, the staking delegator itself. The vault is the keeper entry point: a permissionless `compoundFor` on the vault compounds the owner's rewards into the owner's stake. §3.
-2. **Keeper** — off-chain policy engine + transaction submitter. §4.
+2. **Keeper network** — off-chain policy engine + transaction submitter, scaled by a pm2-reconciled fleet (D17). §4.
 3. **`CompoundFunding`** — on-chain escrow where validators deposit MON and authorizes keeper fees by EIP-712 signature. §5.
 4. **Indexer** — persists `AutoCompoundExecuted` events (users, validators, epochs, gas) for the registry dashboard and funding claims. §6.
-5. **Registry / dashboard** — public frontend (`~/dev/monad-auto-restake-ui`, Vite + wagmi): validator selection, delegate/undelegate/withdraw/claim, opt-in with per-cluster restake periods (localnet 1m/5m/20m/1h · testnet 1h/6h/24h · mainnet 1w/2w/1mo), keeper enrollment. Backed by `scripts/backend/server-elysia.ts` (faucet, vault deploy/derivation, enrollment API).
+5. **Registry / dashboard** — public frontend (`~/dev/monad-auto-restake-ui`, Vite + wagmi): validator selection, delegate/undelegate/withdraw/claim, opt-in with per-cluster restake periods (localnet 1m/5m/20m/1h · testnet 1h/6h/24h · mainnet 1w/2w/1mo), keeper enrollment. Backed by `scripts/backend/server-elysia.ts` (faucet, vault deploy/derivation, enrollment API, SQLite persistence).
 
 ---
 
@@ -202,9 +202,11 @@ for each (vault, validatorId) in funded enrollment set:
    6. FUNDING GATE
       if validator has no active funding authorization for this delegator: skip
 
-   → submit compoundFor(validatorId) on the VAULT (gas paid by keeper)
+   → ATOMIC DB claim first (compound_log, §4.4) — only the winning keeper submits
+   → submit compoundFor(validatorId) on the VAULT (gas paid by keeper);
+     transient failures retry with backoff — deterministic reverts never do (§4.4)
    → await N block confirmations (finality)
-   → read AutoCompoundExecuted event; record (vault, validatorId, epoch, gas used)
+   → read AutoCompoundExecuted event; record (vault, validatorId, epoch, gas used, duration)
    → request fee claim against CompoundFunding (validator-signed authorization)
 ```
 
@@ -226,6 +228,35 @@ Plus the on-chain safety gates: vault deployed (code non-empty — a call to a c
 | Compound too frequently | Wasted gas; gate 5 + the dust guard prevent pointless submissions and validator funding caps the exposure; user loses nothing (rewards simply move into stake). |
 | Keeper offline | User's rewards simply stop compounding; another keeper can take over (open network). |
 | Malicious funding claims | Bounded by validator deposits (§5); validators cap exposure and can withdraw. |
+
+---
+
+### 4.4 Keeper network: scaling, claims, retry, failover (D17, built 2026-12-22)
+
+The keeper is not a single process: a **keeper manager** reconciles a pm2-managed fleet against a SQLite DB (the only persistent state — the old enrollment/state JSON files are gone, no migration). All three layers share the DB:
+
+- **`pairs`** — the enrollment set (server-written, UNIQUE triple). A `keeper` column holds the assigned keeper process; NULL = unassigned.
+- **`keepers`** — the fleet registry (pm2 name, HD key index, cold/hot role).
+- **`compound_log`** — one row per compound attempt, with an **atomic claim**: `INSERT (pair_id, bucket, keeper, 'in-flight') ON CONFLICT DO NOTHING` — only the keeper whose insert wins submits. Double-compound is impossible, pairs can be re-assigned between keepers at any time (the claim lives in the DB, not in a per-keeper state file), and a crashed keeper's in-flight claim is taken over after a staleness timeout. The row carries denormalized delegator/vault/validator, gas, and duration — the per-validator billing statement for funding V2 (§5).
+- Claim bucket: `epoch:<n>` for the default interval, `win:<floor(block / minIntervalBlocks)>` for sub-epoch restake intervals (§3.2/D12) — a plain per-epoch key would block a pair's second compound within an epoch.
+
+**Fleet scaling (hot/cold scheme — the user's rule, decided 2026-12-22).** The fleet = N hot keepers (they have handled pairs) + exactly 1 cold keeper (never handled any — pre-spawned so growth never waits on a spawn; the new pair lands on the running cold keeper, which becomes hot, and a new cold is spawned in the background). New pairs go to the hot keeper with the fewest pairs; at capacity the cold absorbs. A hot keeper is dissolved when
+
+```
+sum(pairs over hot keepers) < delete_threshold × max_pairs × (hot_count − 1)
+```
+
+— the smallest hot keeper is dissolved, its pairs redistributed lowest-first. The two worked examples from the design review (max 4,000, threshold 0.75) are asserted verbatim in `scripts/tests/keeper-fleet.test.ts`.
+
+**Pairs per keeper — measured.** The manager estimates `max_pairs = epoch_seconds ÷ round_trip_EMA × utilization` from the EMA of `compound_log.duration_ms`, clamped (defaults: utilization 0.5, floor 100, ceiling 4,000); `KEEPER_MAX_PAIRS` fixes it if desired. Sanity: at ~2 s measured round trips and a ~4h12m epoch one keeper handles ~3,780 pairs at 50 % utilization — consistent with the §4.2 economics; the real bottlenecks at scale are per-keeper RPC rate limits and gas funding, not compute.
+
+**RPC failover.** Every process (server, manager, keepers) holds a **list** of RPC endpoints (`MONAD_*_RPC_URLS`) and switches from a failed endpoint to a healthy one (viem `fallback`: unhealthy endpoints ranked down, re-probed every 60 s). Previously only the `/rpc` proxy failed over.
+
+**Submit retry.** A compound submit retries transient failures (RPC timeout/connection/429, receipt-wait timeouts) with backoff (`KEEPER_RETRY_MAX`, default 3). A broadcast whose receipt wait timed out is re-waited by tx hash — never resubmitted. Deterministic failures (on-chain revert — e.g. the delegation was removed mid-flight — and fee-cap violations) are never retried; the failed claim blocks the window so gas is not wasted re-submitting a guaranteed revert.
+
+**Keeper keys.** HD-derived from a dedicated fleet mnemonic (m/44'/60'/0'/0/n) — hot keys by definition, separable and minimally funded. Localnet: hardhat dev mnemonic default + automatic funding from the admin account. Testnet/mainnet: manual faucet funding of the derived keys.
+
+**Localnet parity.** The manager runs under pm2 locally too (`ecosystem.local.config.cjs`) — the fleet spawn/allocate/dissolve loop is exercised on localnet exactly as on the VPS.
 
 ---
 
@@ -303,6 +334,9 @@ The precompile resolves delegators by `msg.sender`, so an existing EOA delegatio
 - **Localnet (Monad solonet — primary integration environment):** a complete Monad network in Docker (`~/dev/monad-solonet`, controlled by `scripts/localnet.sh`), running the same node software as testnet/mainnet — so the **real staking precompile** exists locally. Forked environments **do not** work against the precompile (no code at `0x…1000` in forks) and are not used for precompile tests. All integration flows are **Node.js/TypeScript scripts** (Bun + viem, `scripts/backend/`, entry points via `package.json`): the epoch-timing matrix (`bun run timing-matrix`, verified 2026-12-16: 6/6 — `inDelay=false` at the tx → compound activates n+1, `inDelay=true` → n+2; the delay window is the ~50 rounds BEFORE each boundary), dust reverts, delegate → claim → undelegate → withdraw lifecycle (`bun run staking-demo`), the full vault round trip (`bun run vault-demo`: deploy → deposit → delegate → keeper compound → pause/resume → undelegate → withdraw → withdrawTo, verified against the real precompile + a live keeper compound of a vault pair). Localnet properties: chain id **20143**, 10 pre-funded dev accounts (100 MON each, `test test … junk` mnemonic), unlimited MON / effectively free gas, one auto-registered validator (id 1), epoch ~10,000 blocks (~1h) by default — the demo scripts poll epoch boundaries, so long waits are normal on a fresh chain. State control: `scripts/localnet.sh start|pause|stop` (pause = stop block production, state preserved; stop = reset to genesis). **Delayed execution:** the txpool validates a sender's balance against the state from `EXECUTION_DELAY` (3) blocks back, so transactions from a freshly funded account are dropped with "Signer had insufficient balance" until the funding has aged ~4 blocks — scripts wait via `waitForBalanceVisibility` after funding an account (and the fixed-gas precompile retry must not hardcode a fee cap below the node's base fee).
 - **Testnet (Monad testnet — final staging):** the same TS scripts re-run against `MONAD_TESTNET_RPC_URL` with a real keystore signer (§7 flow unchanged) before anything touches mainnet; verifies real-world fees, finality, and wallet support. Also re-verify the `inDelay` semantics on the testnet build (solonet measurements may differ from mainnet's; probe first).
 - **Keeper sim:** replay recorded epoch data against policy gates; property: gates never submit inside the delay window; min-stake + dust gates hold (profitability is deliberately not a gate, D16). 19 vitest cases.
+- **Keeper DB (D17):** schema, pair CRUD, the atomic claim (second keeper loses to in-flight; settled windows block; stale in-flight takeover), finish/fail, billing columns, estimator input — `keeper-db.test.ts`, 12 cases, against a real SQLite file. The whole vitest suite runs under BOTH runtimes (`test-vitest` Node → node:sqlite; `test-vitest-bun` Bun → bun:sqlite, the production driver) — the two drivers' `null`/`undefined` divergence for missing rows is normalized inside the DB module, and a live-verified bug (hasFreshInFlight true on an empty table under Bun, invisible to the Node-only tests) is why the dual run exists.
+- **Fleet logic (D17):** allocation (lowest hot keeper; cold absorption at capacity), dissolve rule, lowest-first redistribution, the estimator — `keeper-fleet.test.ts`; the design review's worked examples are asserted verbatim.
+- **Submit retry (D17):** transient retry with backoff, no-retry classification (revert / fee-cap), attempt budget, same-hash re-wait — `keeper-submit.test.ts`.
 - **Funding:** signature replay, nonce reuse, capped withdrawal, deposit insufficiency.
 
 ## 10. Audit Scope

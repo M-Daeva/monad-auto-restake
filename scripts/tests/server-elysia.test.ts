@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Address } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { Network, type Provider, type TxSigner } from "../common";
+import { openDb, type KeeperDb } from "../backend/keeper/db";
 import {
   buildApp,
   ENROLLMENT_DOMAIN,
@@ -49,7 +50,7 @@ const fakeProvider = {
 const fakeSigner = { address: KEEPER } as unknown as TxSigner;
 
 let enrollmentDir: string;
-let enrollmentPath: string;
+let db: KeeperDb;
 let app: App;
 
 function request(method: string, path: string, body?: unknown) {
@@ -65,18 +66,19 @@ beforeEach(async () => {
   // test requires no static dir
   delete process.env.SERVER_STATIC_DIR;
   enrollmentDir = mkdtempSync(join(tmpdir(), "restake-enrollment-"));
-  enrollmentPath = join(enrollmentDir, "keeper-enrollment.json");
+  db = openDb(join(enrollmentDir, "keeper-db.sqlite")); // enrollment lives in the DB (D17)
   app = buildApp({
     provider: fakeProvider,
     signer: fakeSigner,
     rpcUrl: RPC_URL,
-    enrollmentPath,
+    db,
     chainId: CHAIN_ID,
     geometry: GEOMETRY,
   });
 });
 
 afterEach(() => {
+  db.close();
   rmSync(enrollmentDir, { recursive: true, force: true });
   vi.unstubAllGlobals();
 });
@@ -134,8 +136,10 @@ describe("server-elysia", () => {
     const added = await app.handle(request("POST", "/enrollment", await signed("add")));
     expect(added.status).toBe(200);
     expect((await added.json()).pairs).toHaveLength(1);
-    expect(existsSync(enrollmentPath)).toBe(true);
-    expect(readFileSync(enrollmentPath, "utf8")).toContain("server-elysia.ts");
+    // the pair is persisted in the keeper DB, unassigned until the manager
+    // allocates it to a keeper
+    expect(db.listPairs()).toHaveLength(1);
+    expect(db.listPairs()[0].keeper).toBeNull();
 
     // same pair again → no duplicate
     const again = await app.handle(request("POST", "/enrollment", await signed("add")));
@@ -274,7 +278,7 @@ describe("server-elysia", () => {
       provider: fakeProvider,
       signer: fakeSigner,
       rpcUrl: "http://rpc.local, http://rpc2.local",
-      enrollmentPath,
+      db,
       chainId: CHAIN_ID,
       geometry: GEOMETRY,
     });

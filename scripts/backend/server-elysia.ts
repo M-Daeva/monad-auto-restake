@@ -2,7 +2,9 @@
 // Bun.serve server.ts was deleted after this port was validated on the VPS).
 // Endpoints: faucet, vault deploy/derivation, keeper enrollment, /rpc proxy,
 // static UI — plus swagger docs, helmet headers, per-IP rate limiting and
-// schema-validated bodies (docs/deployment.md §9).
+// schema-validated bodies (docs/deployment.md §9). Enrollment persists to the
+// keeper SQLite DB (keeper/db.ts — pairs table, keeper = NULL until the
+// keeper manager assigns them; D17).
 //
 //   bun run server-elysia
 //
@@ -27,6 +29,9 @@
 //                          the proxy fails over to the next entry on 429/5xx
 //                          (SERVER_RPC_PROXY_URL still works as a single URL)
 //                          default testnet: <network RPC>,https://monad-testnet.drpc.org
+//   MONAD_*_RPC_URLS       the backend's OWN RPC list (comma-separated) — the
+//                          provider fails over from a failed endpoint to a
+//                          healthy one (scripts/common/provider.ts)
 //   RATE_LIMIT_MAX         per-IP API requests per RATE_LIMIT_WINDOW_SEC (default 300)
 //   RPC_RATE_LIMIT_MAX     per-IP /rpc requests per window (default 1000 — wallets
 //                          are bursty; a tight API budget breaks them)
@@ -39,8 +44,8 @@ import { swagger } from "@elysiajs/swagger";
 import { Elysia, t } from "elysia";
 import { helmet } from "elysia-helmet";
 import { rateLimit } from "elysia-rate-limit";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, join } from "node:path";
 import {
   BaseError,
   decodeFunctionResult,
@@ -53,7 +58,7 @@ import {
   type Address,
 } from "viem";
 import {
-  createProvider,
+  createProviderFromList,
   handleTx,
   monadStakingAbi,
   Network,
@@ -62,8 +67,10 @@ import {
   type Provider,
   type TxSigner,
 } from "../common";
+import { openDb, type KeeperDb } from "./keeper/db";
+import { geometryFor } from "./keeper/geometry";
 import { loadAdminSigner } from "./signer.node";
-import { getRpc } from "./utils";
+import { getRpc, getRpcList } from "./utils";
 import { deriveVaultAddress, deployVault, vaultStatus } from "./vault-address";
 
 const NETWORK = (process.env.SERVER_NETWORK as Network) ?? Network.MonadLocalnet;
@@ -87,12 +94,7 @@ const FAUCET_ENABLED =
     ? NETWORK === Network.MonadLocalnet
     : process.env.FAUCET_ENABLED === "1" || process.env.FAUCET_ENABLED === "true";
 
-// per-chain epoch geometry (mirrors keeper.ts; localnet fast-epoch override)
-const EPOCH_GEOMETRY: Record<number, { length: number; delay: number }> = {
-  20143: { length: 100, delay: 50 },
-  10143: { length: 50_000, delay: 5_000 },
-  143: { length: 50_000, delay: 5_000 },
-};
+// per-chain epoch geometry (keeper/geometry.ts — shared with keeper + manager)
 
 // ── tx serialization ─────────────────────────────────────────────────────────
 
@@ -149,31 +151,21 @@ export const ENROLLMENT_TYPES = {
 
 export type EnrollmentOp = "add" | "remove";
 
-interface Enrollment {
-  /** delegator = the user's EOA (owner; display + fee-claim only).
-   * vault = the per-user vault (spec §3): the keeper calls compoundFor on the
-   * vault — the vault is the staking delegator. */
-  pairs: { delegator: Address; vault: Address; validatorId: number }[];
+interface EnrollmentPair {
+  delegator: Address;
+  vault: Address;
+  validatorId: number;
 }
 
-function readEnrollment(path: string): Enrollment {
-  if (!existsSync(path)) return { pairs: [] };
-  return JSON.parse(readFileSync(path, "utf8")) as Enrollment;
-}
-
-function writeEnrollment(path: string, enrollment: Enrollment) {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(
-    path,
-    JSON.stringify(
-      {
-        _note: `Managed by server-elysia.ts (network ${NETWORK}). The keeper reloads this file every loop.`,
-        pairs: enrollment.pairs,
-      },
-      null,
-      2,
-    ),
-  );
+/** The enrollment set as the API exposes it (from the keeper DB, pairs table). */
+function listEnrollment(db: KeeperDb): { pairs: EnrollmentPair[] } {
+  return {
+    pairs: db.listPairs().map((p) => ({
+      delegator: p.delegator as Address,
+      vault: p.vault as Address,
+      validatorId: p.validatorId,
+    })),
+  };
 }
 
 // ── static UI ────────────────────────────────────────────────────────────────
@@ -245,18 +237,19 @@ export interface ServerDeps {
   signer: TxSigner;
   /** upstream JSON-RPC for POST /rpc, comma-separated for failover */
   rpcUrl: string;
-  enrollmentPath: string;
+  /** the keeper SQLite DB — enrollment lives in its pairs table (D17) */
+  db: KeeperDb;
   /** chain id of the served network (epoch-geometry lookup) */
   chainId: number;
   geometry: { length: number; delay: number };
 }
 
-/** Builds the app with injected deps (tests pass a fake provider). */
+/** Builds the app with injected deps (tests pass a fake provider + temp DB). */
 export function buildApp({
   provider,
   signer,
   rpcUrl,
-  enrollmentPath,
+  db,
   chainId,
   geometry,
 }: ServerDeps) {
@@ -361,7 +354,7 @@ export function buildApp({
             : { epoch: epoch.toString(), inDelay, length: geometry.length, delay: geometry.delay },
         faucet: { enabled: FAUCET_ENABLED, amountMon: FAUCET_AMOUNT_MON, cooldownSec: FAUCET_COOLDOWN_SEC },
         keeper: signer.address,
-        enrollment: readEnrollment(enrollmentPath).pairs,
+        enrollment: listEnrollment(db).pairs,
       };
     })
 
@@ -446,7 +439,7 @@ export function buildApp({
     )
 
     // ── enrollment ─────────────────────────────────────────────────────────
-    .get("/enrollment", () => ({ pairs: readEnrollment(enrollmentPath).pairs }))
+    .get("/enrollment", () => listEnrollment(db))
     .post(
       "/enrollment",
       ({ body, set }) => mutateEnrollment("add", body, set),
@@ -568,21 +561,14 @@ export function buildApp({
         error: `enrollment signature invalid — the delegator's wallet must sign this ${op} request (EIP-712)`,
       };
     }
-    const samePair = (p: Enrollment["pairs"][number]) =>
-      p.delegator.toLowerCase() === delegator.toLowerCase() &&
-      p.vault.toLowerCase() === vault.toLowerCase() &&
-      p.validatorId === body.validatorId;
-    const enrollment = readEnrollment(enrollmentPath);
-    const exists = enrollment.pairs.some(samePair);
-    if (op === "add" && !exists) {
-      enrollment.pairs.push({ delegator, vault, validatorId: body.validatorId });
-      writeEnrollment(enrollmentPath, enrollment);
+    // the keeper DB is the enrollment store (D17): the pair row is idempotent
+    // (UNIQUE triple), and the keeper manager assigns it to a keeper fleet slot
+    if (op === "add") {
+      db.addPair({ delegator, vault, validatorId: body.validatorId });
+    } else {
+      db.removePair(delegator, vault, body.validatorId);
     }
-    if (op === "remove" && exists) {
-      enrollment.pairs = enrollment.pairs.filter((p) => !samePair(p));
-      writeEnrollment(enrollmentPath, enrollment);
-    }
-    return { pairs: enrollment.pairs };
+    return listEnrollment(db);
   }
 
   return app;
@@ -595,16 +581,14 @@ export type App = ReturnType<typeof buildApp>;
 
 async function main() {
   const signer = await loadAdminSigner();
-  const rpcUrl = getRpc(NETWORK);
-  const provider = createProvider(NETWORK, rpcUrl, signer);
+  const rpcUrls = getRpcList(NETWORK);
+  const provider = createProviderFromList(NETWORK, rpcUrls, signer);
   const chainId = await provider.client.getChainId();
-  const geometry = EPOCH_GEOMETRY[chainId];
-  if (!geometry) throw new Error(`no epoch geometry for chain id ${chainId}`);
-  const enrollmentPath =
-    process.env.KEEPER_ENROLLMENT ?? new URL("./keeper-enrollment.json", import.meta.url).pathname;
+  const geometry = geometryFor(chainId);
+  const db = openDb(process.env.KEEPER_DB ?? new URL("./keeper-db.sqlite", import.meta.url).pathname);
 
   console.log(`\n═══ monad-auto-restake server (elysia) ═══`);
-  console.log(`network ${NETWORK} · chain id ${chainId} · rpc ${rpcUrl}`);
+  console.log(`network ${NETWORK} · chain id ${chainId} · rpc ${rpcUrls.join(", ")}`);
   console.log(`signer/keeper ${signer.address} · port ${PORT}`);
   console.log(
     `faucet ${FAUCET_ENABLED ? `enabled: ${FAUCET_AMOUNT_MON} MON / ${FAUCET_COOLDOWN_SEC}s per address` : "disabled"}`,
@@ -613,10 +597,10 @@ async function main() {
     `rate limit ${RATE_LIMIT_MAX} API / ${RPC_RATE_LIMIT_MAX} rpc req / ${RATE_LIMIT_WINDOW_SEC}s per client IP`,
   );
   console.log(`rpc proxy → ${RPC_PROXY_URLS}`);
-  console.log(`enrollment ${enrollmentPath}`);
+  console.log(`enrollment db ${process.env.KEEPER_DB ?? "scripts/backend/keeper-db.sqlite"}`);
   if (STATIC_DIR) console.log(`static UI ${STATIC_DIR}`);
 
-  const app = buildApp({ provider, signer, rpcUrl: RPC_PROXY_URLS, enrollmentPath, chainId, geometry });
+  const app = buildApp({ provider, signer, rpcUrl: RPC_PROXY_URLS, db, chainId, geometry });
   app.listen({ port: PORT, hostname: "0.0.0.0" });
   console.log(`listening on http://0.0.0.0:${PORT} · docs http://localhost:${PORT}/swagger\n`);
 }

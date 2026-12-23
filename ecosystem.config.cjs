@@ -5,8 +5,14 @@
 //   pm2 save && pm2 startup   # survive reboots
 //
 // One origin serves everything: caddy :443 → restake-server
-// (API + /rpc proxy + static UI from SERVER_STATIC_DIR). The keeper talks to
-// the public testnet RPC directly.
+// (API + /rpc proxy + static UI from SERVER_STATIC_DIR).
+//
+// The keeper fleet is DYNAMIC (D17): restake-manager spawns/stops the
+// restake-keeper-* processes itself via the pm2 API (hot/cold scheme, see
+// docs/deployment.md §13) — do NOT add static keeper entries here, the
+// manager owns them. Keepers talk to the chain through the RPC list in
+// .env-remote (MONAD_TESTNET_RPC_URLS) and share the SQLite DB
+// (KEEPER_DB).
 module.exports = {
   apps: [
     {
@@ -24,14 +30,15 @@ module.exports = {
       },
     },
     {
-      name: "restake-keeper",
+      name: "restake-manager",
       script: "bun",
-      args: "run keeper",
+      args: "run keeper-manager",
       cwd: "/root/monad-auto-restake",
       autorestart: true,
       restart_delay: 5000,
       env: {
-        // keeper config lives in the same .env-remote (see restake-server)
+        // manager config lives in the same .env-remote (KEEPER_MNEMONIC,
+        // KEEPER_DB, MONAD_TESTNET_RPC_URLS, ...) — see restake-server
         ENV_FILE: "/root/monad-auto-restake/.env-remote",
       },
     },
