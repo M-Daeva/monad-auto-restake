@@ -1,24 +1,44 @@
 // server-elysia.ts — the UI backend on Elysia (the only backend: the hand-rolled
 // Bun.serve server.ts was deleted after this port was validated on the VPS).
-// Endpoints: faucet, vault deploy/derivation, keeper enrollment, /rpc proxy,
-// static UI — plus swagger docs, helmet headers, per-IP rate limiting and
-// schema-validated bodies (docs/deployment.md §9).
+// Endpoints: faucet, vault deploy/derivation, the vault registry (enrollment
+// is DERIVED on-chain by the keeper manager — D20), /rpc proxy, static UI —
+// plus swagger docs, helmet headers, per-IP rate limiting and schema-validated
+// bodies (docs/deployment.md §9). The vault registry persists to the keeper
+// SQLite DB (keeper/db.ts — vaults table); the manager derives the pairs
+// table from it (keeper = NULL until it assigns them; D17).
 //
 //   bun run server-elysia
 //
-// Endpoints (identical contract to server.ts):
+// Endpoints:
 //   GET    /info                network, chain id, faucet policy, keeper
 //                               (signer) address, epoch
 //   POST   /faucet              { "address": "0x…" } → drip MON to the address
-//   GET    /vault/address       ?owner=0x… → the owner's per-user vault
+//   GET    /vault/address       ?owner=0x… → the owner's per-user vault (a
+//                               deployed vault is registered for enrollment
+//                               derivation as a side effect — lazy migration)
 //   POST   /vault/deploy        { "owner": "0x…" } → deploy via CREATE2 factory
-//   GET    /enrollment          the keeper's enrollment set (pairs)
-//   POST   /enrollment          { delegator, vault, validatorId, sig } — add a
-//                               pair; sig = the DELEGATOR's EIP-712 signature
-//                               over { op:"add", delegator, vault, validatorId }
-//                               (the wallet signature is the enrollment auth)
-//   DELETE /enrollment          same body, op:"remove" — remove the pair
+//                               (admin pays gas; idempotent; registers the vault)
+//   POST   /vault/register      { "owner": "0x…" } → register a deployed vault
+//                               (deployed elsewhere — demo scripts, a front-run
+//                               deploy). NO signature: registration alone is
+//                               inert, enrollment follows the owner's ON-CHAIN
+//                               state (autoCompoundEnabled + delegations)
+//   GET    /enrollment          the keeper's enrollment set (pairs — derived by
+//                               the manager; read-only here)
 //   POST   /rpc                 JSON-RPC proxy to the chain (VPS deployments)
+//   GET    /fund/state          keeper-fleet funding state (the unlisted
+//                               /fund page — the PAGE owns /fund via the SPA
+//                               fallback, the API lives under /fund/state +
+//                               /fund/plan): per-keeper pairs/balance/ratio
+//                               for every DB keeper PLUS the next derivable
+//                               fleet keys (exists=false, fundable BEFORE
+//                               they exist — their balances are included so
+//                               pre-funded future keepers show up)
+//   POST   /fund/plan           { amountMon, coldCount, coldAmountMon } →
+//                               the distribution plan (keeper/fund.ts ratio
+//                               water-fill). The server only COMPUTES: the
+//                               operator's connected wallet sends the
+//                               transfers — /fund is permissionless by design
 //   GET    /swagger             interactive API docs
 //   GET    *                    static UI (SERVER_STATIC_DIR, SPA fallback)
 //
@@ -27,10 +47,22 @@
 //                          the proxy fails over to the next entry on 429/5xx
 //                          (SERVER_RPC_PROXY_URL still works as a single URL)
 //                          default testnet: <network RPC>,https://monad-testnet.drpc.org
+//   MONAD_*_RPC_URLS       the backend's OWN RPC list (comma-separated) — the
+//                          provider fails over from a failed endpoint to a
+//                          healthy one (scripts/common/provider.ts)
 //   RATE_LIMIT_MAX         per-IP API requests per RATE_LIMIT_WINDOW_SEC (default 300)
 //   RPC_RATE_LIMIT_MAX     per-IP /rpc requests per window (default 1000 — wallets
 //                          are bursty; a tight API budget breaks them)
 //   RATE_LIMIT_WINDOW_SEC  window in seconds (default 60)
+//   KEEPER_MNEMONIC        the fleet mnemonic — ALSO read here (not only by the
+//                          keeper manager): /fund derives keeper addresses from
+//                          it. Required off-localnet (the hardhat dev mnemonic
+//                          is the localnet default), same as the manager.
+//   KEEPER_PM2_PREFIX      keeper pm2 name prefix (default "restake-keeper") —
+//                          labels the future fleet keys in the /fund state
+//   FUND_COLD_PREVIEW      floor of future fleet keys GET /fund/state previews
+//                          (default 3); grows with the last plan's coldCount
+//                          and every future key that already holds a balance
 // The limiter keys clients on X-Forwarded-For (Caddy sets it): Bun's
 // requestIP() only sees the proxy's socket address, which would merge EVERY
 // visitor into one bucket and 429 the whole site (see docs/deployment.md §9).
@@ -39,21 +71,19 @@ import { swagger } from "@elysiajs/swagger";
 import { Elysia, t } from "elysia";
 import { helmet } from "elysia-helmet";
 import { rateLimit } from "elysia-rate-limit";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, join } from "node:path";
 import {
   BaseError,
   decodeFunctionResult,
   encodeFunctionData,
   formatEther,
   getAddress,
-  isAddress,
   parseEther,
-  recoverTypedDataAddress,
   type Address,
 } from "viem";
 import {
-  createProvider,
+  createProviderFromList,
   handleTx,
   monadStakingAbi,
   Network,
@@ -62,9 +92,13 @@ import {
   type Provider,
   type TxSigner,
 } from "../common";
+import { openDb, type KeeperDb } from "./keeper/db";
+import { coldTargets, distributeDeposit, formatRatio } from "./keeper/fund";
+import { geometryFor } from "./keeper/geometry";
+import { HARDIHAT_MNEMONIC, keeperAddress, keeperName } from "./keeper/keys";
 import { loadAdminSigner } from "./signer.node";
-import { getRpc } from "./utils";
-import { deriveVaultAddress, deployVault, vaultStatus } from "./vault-address";
+import { getRpc, getRpcList } from "./utils";
+import { deployVault, vaultStatus } from "./vault-address";
 
 const NETWORK = (process.env.SERVER_NETWORK as Network) ?? Network.MonadLocalnet;
 const PORT = Number(process.env.SERVER_PORT ?? 8787);
@@ -87,12 +121,7 @@ const FAUCET_ENABLED =
     ? NETWORK === Network.MonadLocalnet
     : process.env.FAUCET_ENABLED === "1" || process.env.FAUCET_ENABLED === "true";
 
-// per-chain epoch geometry (mirrors keeper.ts; localnet fast-epoch override)
-const EPOCH_GEOMETRY: Record<number, { length: number; delay: number }> = {
-  20143: { length: 100, delay: 50 },
-  10143: { length: 50_000, delay: 5_000 },
-  143: { length: 50_000, delay: 5_000 },
-};
+// per-chain epoch geometry (keeper/geometry.ts — shared with keeper + manager)
 
 // ── tx serialization ─────────────────────────────────────────────────────────
 
@@ -124,56 +153,30 @@ function makeMutex() {
 
 // ── enrollment ───────────────────────────────────────────────────────────────
 //
-// Mutations are authorized by the DELEGATOR's wallet signature (EIP-712): the
-// vault owner signs the exact op + pair they submit, and the server recovers
-// the signer — the wallet itself is the enrollment permission (no API keys,
-// no admin ssh). The chain id in the domain blocks cross-chain replay; add and
-// remove are idempotent, so replays are harmless.
-//
-// MUST stay in sync with the UI repo (src/vaultFlow.ts) — same sync contract
-// as abis.ts.
+// The enrollment set is DERIVED from on-chain vault state by the keeper
+// manager (keeper/derive.ts, D20) — the owner's configure/delegate txs are the
+// authorization, so the old EIP-712-signed POST/DELETE /enrollment is gone.
+// This server only maintains the vault REGISTRY (the vaults table): it
+// registers vaults at deploy time and offers the signature-free
+// POST /vault/register for vaults deployed elsewhere. Registration alone is
+// inert — the keeper can only compound pairs whose owner enabled + delegated
+// ON-CHAIN (the same gates compoundFor itself enforces).
 
-export const ENROLLMENT_DOMAIN = {
-  name: "Monad Auto-Restake",
-  version: "1",
-} as const;
-
-export const ENROLLMENT_TYPES = {
-  Enrollment: [
-    { name: "op", type: "string" },
-    { name: "delegator", type: "address" },
-    { name: "vault", type: "address" },
-    { name: "validatorId", type: "uint64" },
-  ],
-} as const;
-
-export type EnrollmentOp = "add" | "remove";
-
-interface Enrollment {
-  /** delegator = the user's EOA (owner; display + fee-claim only).
-   * vault = the per-user vault (spec §3): the keeper calls compoundFor on the
-   * vault — the vault is the staking delegator. */
-  pairs: { delegator: Address; vault: Address; validatorId: number }[];
+interface EnrollmentPair {
+  delegator: Address;
+  vault: Address;
+  validatorId: number;
 }
 
-function readEnrollment(path: string): Enrollment {
-  if (!existsSync(path)) return { pairs: [] };
-  return JSON.parse(readFileSync(path, "utf8")) as Enrollment;
-}
-
-function writeEnrollment(path: string, enrollment: Enrollment) {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(
-    path,
-    JSON.stringify(
-      {
-        _note: `Managed by server-elysia.ts (network ${NETWORK}). The keeper reloads this file every loop.`,
-        pairs: enrollment.pairs,
-      },
-      null,
-      2,
-    ),
-  );
+/** The enrollment set as the API exposes it (from the keeper DB, pairs table). */
+function listEnrollment(db: KeeperDb): { pairs: EnrollmentPair[] } {
+  return {
+    pairs: db.listPairs().map((p) => ({
+      delegator: p.delegator as Address,
+      vault: p.vault as Address,
+      validatorId: p.validatorId,
+    })),
+  };
 }
 
 // ── static UI ────────────────────────────────────────────────────────────────
@@ -245,20 +248,29 @@ export interface ServerDeps {
   signer: TxSigner;
   /** upstream JSON-RPC for POST /rpc, comma-separated for failover */
   rpcUrl: string;
-  enrollmentPath: string;
+  /** the keeper SQLite DB — enrollment lives in its pairs table (D17) */
+  db: KeeperDb;
   /** chain id of the served network (epoch-geometry lookup) */
   chainId: number;
   geometry: { length: number; delay: number };
+  /** fleet mnemonic — /fund derives keeper addresses from it (empty = /fund
+   * answers 503; keep the mnemonic off the server if funding pages are not
+   * served). Localnet fallback: the hardhat dev mnemonic. */
+  keeperMnemonic?: string;
+  /** keeper pm2 name prefix (labels future cold keepers in the /fund queue) */
+  keeperPm2Prefix?: string;
 }
 
-/** Builds the app with injected deps (tests pass a fake provider). */
+/** Builds the app with injected deps (tests pass a fake provider + temp DB). */
 export function buildApp({
   provider,
   signer,
   rpcUrl,
-  enrollmentPath,
+  db,
   chainId,
   geometry,
+  keeperMnemonic = "",
+  keeperPm2Prefix = "restake-keeper",
 }: ServerDeps) {
   const { client } = provider;
   const rpcUrls = rpcUrl
@@ -274,16 +286,6 @@ export function buildApp({
 
   /** 40-hex-char address shape; handlers checksum-normalize via getAddress(). */
   const addressSchema = t.String({ pattern: "^0x[0-9a-fA-F]{40}$" });
-  const enrollmentBody = t.Object({
-    delegator: addressSchema,
-    vault: addressSchema,
-    validatorId: t.Number({ minimum: 0, multipleOf: 1 }),
-    // 65-byte EIP-712 signature (64-byte EIP-2098 accepted too)
-    sig: t.String({ pattern: "^0x[0-9a-fA-F]{128,130}$" }),
-  });
-
-  /** Per-app EIP-712 domain: the chain id binds signatures to this network. */
-  const enrollmentDomain = { ...ENROLLMENT_DOMAIN, chainId } as const;
 
   const app = new Elysia()
     .use(
@@ -361,7 +363,7 @@ export function buildApp({
             : { epoch: epoch.toString(), inDelay, length: geometry.length, delay: geometry.delay },
         faucet: { enabled: FAUCET_ENABLED, amountMon: FAUCET_AMOUNT_MON, cooldownSec: FAUCET_COOLDOWN_SEC },
         keeper: signer.address,
-        enrollment: readEnrollment(enrollmentPath).pairs,
+        enrollment: listEnrollment(db).pairs,
       };
     })
 
@@ -405,6 +407,11 @@ export function buildApp({
       async ({ query }) => {
         const owner = getAddress(query.owner);
         const status = await vaultStatus(provider, owner);
+        // lazy registry migration (D20): a deployed vault this backend did
+        // not deploy (front-run, demo script, earlier build) joins the
+        // registry the first time anyone looks it up — registration alone is
+        // inert, so no auth is needed here
+        if (status.deployed && status.codeMatches) db.addVault(status.vault);
         return {
           owner: status.owner,
           vault: status.vault,
@@ -435,6 +442,7 @@ export function buildApp({
           /* balance probe failed — proceed; the send error will surface the reason */
         }
         const result = await withTxLock(() => deployVault(NETWORK, owner));
+        db.addVault(result.vault); // registry — the manager derives pairs from it
         return {
           owner,
           vault: result.vault,
@@ -444,19 +452,39 @@ export function buildApp({
       },
       { body: t.Object({ owner: addressSchema }) },
     )
+    .post(
+      "/vault/register",
+      async ({ body, set }) => {
+        const owner = getAddress(body.owner);
+        // registers a DEPLOYED vault that this backend did not deploy (demo
+        // scripts, a front-run deploy). Signature-free by design: the pair
+        // enrollment itself is derived from the OWNER'S on-chain state by the
+        // manager, so a hostile registration can only make the keeper poll a
+        // vault — never compound one the owner did not enable + delegate.
+        const status = await vaultStatus(provider, owner);
+        if (!status.deployed) {
+          set.status = 400;
+          return {
+            error: `vault ${status.vault} is not deployed — deploy it first (POST /vault/deploy)`,
+          };
+        }
+        if (!status.codeMatches) {
+          set.status = 400;
+          return {
+            error: `code at ${status.vault} does not match the canonical vault for ${owner}`,
+          };
+        }
+        db.addVault(status.vault);
+        return { owner, vault: status.vault, registered: true };
+      },
+      { body: t.Object({ owner: addressSchema }) },
+    )
 
     // ── enrollment ─────────────────────────────────────────────────────────
-    .get("/enrollment", () => ({ pairs: readEnrollment(enrollmentPath).pairs }))
-    .post(
-      "/enrollment",
-      ({ body, set }) => mutateEnrollment("add", body, set),
-      { body: enrollmentBody },
-    )
-    .delete(
-      "/enrollment",
-      ({ body, set }) => mutateEnrollment("remove", body, set),
-      { body: enrollmentBody },
-    )
+    // Read-only view of the derived set (the manager owns it — D20). The
+    // wallet-signed POST/DELETE are gone: enable = the owner's on-chain
+    // configure tx, remove = undelegate / pause / setValidatorExcluded.
+    .get("/enrollment", () => listEnrollment(db))
 
     // ── /rpc: JSON-RPC proxy (VPS deployments, docs/deployment.md) ─────────
     .post("/rpc", async ({ request, set }) => {
@@ -506,6 +534,129 @@ export function buildApp({
       });
     })
 
+    // ── /fund: keeper-fleet funding (unlisted, permissionless — the
+    // operator's connected wallet sends the transfers, the server only
+    // computes the plan; pairs live in its DB, balances come from the chain).
+    // The PAGE lives at /fund (SPA fallback serves index.html there) — the
+    // API must NOT claim GET /fund, or the page would return JSON instead.
+    .get("/fund/state", async ({ set }) => {
+      if (!keeperMnemonic) {
+        set.status = 503;
+        return { error: "KEEPER_MNEMONIC is not set on the server — /fund cannot derive keeper addresses" };
+      }
+      const { keepers, rows } = await fundState();
+      // Future fleet keys are part of the fleet state TOO, with their real
+      // balances: the operator funds them BEFORE they exist, so the page must
+      // show what has already arrived on them. The preview floor is
+      // FUND_COLD_PREVIEW, raised by the last plan's coldCount (the operator
+      // targeted N cold keepers → the state keeps showing them), and any
+      // further key with a NON-ZERO balance is included too — funded keys
+      // must never be invisible. Capped at 20 future keys.
+      const maxIndex = rows.reduce((m, r) => Math.max(m, r.keyIndex), 0);
+      const floor = Math.max(
+        Number(process.env.FUND_COLD_PREVIEW ?? 3),
+        Number(db.getMeta("fund_last_cold_count") ?? 0),
+      );
+      const future: {
+        name: string;
+        address: Address;
+        role: "cold";
+        pairs: 0;
+        balanceWei: string;
+        ratio: null;
+        exists: false;
+      }[] = [];
+      for (let i = maxIndex + 1; future.length < 20; i++) {
+        const address = keeperAddress(keeperMnemonic, i);
+        const balanceWei = await client.getBalance({ address });
+        if (balanceWei === 0n && future.length >= floor) break;
+        future.push({
+          name: keeperName(keeperPm2Prefix, i),
+          address,
+          role: "cold",
+          pairs: 0,
+          balanceWei: balanceWei.toString(),
+          ratio: null,
+          exists: false,
+        });
+      }
+      return { keepers: [...keepers, ...future] };
+    })
+    .post(
+      "/fund/plan",
+      async ({ body, set }) => {
+        let depositWei: bigint;
+        let coldAmountWei: bigint;
+        try {
+          depositWei = parseEther(String(body.amountMon));
+          coldAmountWei = parseEther(String(body.coldAmountMon));
+        } catch {
+          set.status = 400;
+          return { error: "amountMon / coldAmountMon must be decimal MON amounts (≤ 18 decimals)" };
+        }
+        if (depositWei === 0n && (body.coldCount === 0 || coldAmountWei === 0n)) {
+          set.status = 400;
+          return { error: "nothing to fund — set amountMon, or coldCount with coldAmountMon" };
+        }
+        if (!keeperMnemonic) {
+          set.status = 503;
+          return { error: "KEEPER_MNEMONIC is not set on the server — /fund cannot derive keeper addresses" };
+        }
+        const { keepers, rows } = await fundState();
+        // the ratio water-fill over keepers WITH pairs (0-pair keepers have
+        // ratio ∞ and are funded separately, below — keeper/fund.ts)
+        const { transfers, unusedWei } = distributeDeposit(
+          keepers
+            .filter((k) => k.pairs > 0)
+            .map((k) => ({
+              name: k.name,
+              address: k.address,
+              pairs: k.pairs,
+              balanceWei: BigInt(k.balanceWei),
+            })),
+          depositWei,
+        );
+        // cold pre-funding: the current 0-pair keeper(s) first, then future
+        // fleet keys (fundable BEFORE the manager spawns them)
+        if (body.coldCount > 0 && coldAmountWei > 0n) {
+          for (const t of coldTargets({
+            mnemonic: keeperMnemonic,
+            prefix: keeperPm2Prefix,
+            existing: keepers.map((k, i) => ({ name: k.name, keyIndex: rows[i].keyIndex, pairs: k.pairs })),
+            count: body.coldCount,
+          })) {
+            transfers.push({
+              name: t.name,
+              address: t.address,
+              amountWei: coldAmountWei,
+              pairs: 0,
+              ratioBefore: null,
+              ratioAfter: null,
+              kind: "cold",
+              exists: t.exists,
+            });
+          }
+          // remember how many cold keepers the operator targets — the state
+          // endpoint keeps previewing at least that many future keys
+          db.setMeta("fund_last_cold_count", String(body.coldCount));
+        }
+        return {
+          transfers: transfers.map((t) => ({ ...t, amountWei: t.amountWei.toString() })),
+          totalWei: transfers.reduce((s, t) => s + t.amountWei, 0n).toString(),
+          depositWei: depositWei.toString(),
+          coldWei: (coldAmountWei * BigInt(body.coldCount)).toString(),
+          unusedWei: unusedWei.toString(),
+        };
+      },
+      {
+        body: t.Object({
+          amountMon: t.Number({ minimum: 0 }),
+          coldCount: t.Number({ minimum: 0, maximum: 20, multipleOf: 1, default: 0 }),
+          coldAmountMon: t.Number({ minimum: 0, default: 0 }),
+        }),
+      },
+    )
+
     // ── static UI + 404 (optional, for VPS deployments) ────────────────────
     .all("*", async ({ request, path, set }) => {
       if (request.method === "GET" && staticDir) {
@@ -520,69 +671,35 @@ export function buildApp({
       return { error: "not found" };
     });
 
-  /** shared POST/DELETE enrollment logic (vault must be the canonical pair,
-   * and the delegator must have signed the exact op + pair) */
-  async function mutateEnrollment(
-    op: EnrollmentOp,
-    body: { delegator: string; vault: string; validatorId: number; sig: string },
-    set: { status?: number | string },
-  ) {
-    const delegator = getAddress(body.delegator);
-    // every pair is a vault pair: the vault must be the one derived from the
-    // delegator — anything else would enroll a keeper call to the wrong contract
-    const derived = deriveVaultAddress(delegator);
-    if (!isAddress(body.vault)) {
-      set.status = 400;
-      return { error: "need { vault: '0x…' } — the vault derived from the delegator" };
-    }
-    const vault = getAddress(body.vault);
-    if (vault !== derived) {
-      set.status = 400;
-      return {
-        error: `vault ${body.vault} is not the canonical vault for delegator ${delegator} (derived: ${derived})`,
-      };
-    }
-
-    // the delegator's wallet signature over { op, delegator, vault, validatorId }
-    // on THIS chain is the enrollment permission — recover and compare
-    let recovered: Address;
-    try {
-      recovered = await recoverTypedDataAddress({
-        domain: enrollmentDomain,
-        types: ENROLLMENT_TYPES,
-        primaryType: "Enrollment",
-        message: {
-          op,
-          delegator,
-          vault,
-          validatorId: BigInt(body.validatorId),
-        } as const,
-        signature: body.sig as `0x${string}`,
+  /** keeper rows + pair counts + HD-derived addresses + chain balances — the
+   * shared feed for GET /fund and POST /fund/plan. */
+  async function fundState() {
+    const rows = db.listKeepers();
+    const pairs = db.listPairs();
+    const keepers: {
+      name: string;
+      address: Address;
+      role: "cold" | "hot";
+      pairs: number;
+      balanceWei: string;
+      ratio: string | null;
+      exists: boolean;
+    }[] = [];
+    for (const row of rows) {
+      const address = keeperAddress(keeperMnemonic, row.keyIndex);
+      const count = pairs.filter((p) => p.keeper === row.name).length;
+      const balanceWei = await client.getBalance({ address });
+      keepers.push({
+        name: row.name,
+        address,
+        role: row.role,
+        pairs: count,
+        balanceWei: balanceWei.toString(),
+        ratio: count > 0 ? formatRatio(balanceWei, count) : null,
+        exists: true,
       });
-    } catch {
-      recovered = "0x0000000000000000000000000000000000000000";
     }
-    if (recovered.toLowerCase() !== delegator.toLowerCase()) {
-      set.status = 401;
-      return {
-        error: `enrollment signature invalid — the delegator's wallet must sign this ${op} request (EIP-712)`,
-      };
-    }
-    const samePair = (p: Enrollment["pairs"][number]) =>
-      p.delegator.toLowerCase() === delegator.toLowerCase() &&
-      p.vault.toLowerCase() === vault.toLowerCase() &&
-      p.validatorId === body.validatorId;
-    const enrollment = readEnrollment(enrollmentPath);
-    const exists = enrollment.pairs.some(samePair);
-    if (op === "add" && !exists) {
-      enrollment.pairs.push({ delegator, vault, validatorId: body.validatorId });
-      writeEnrollment(enrollmentPath, enrollment);
-    }
-    if (op === "remove" && exists) {
-      enrollment.pairs = enrollment.pairs.filter((p) => !samePair(p));
-      writeEnrollment(enrollmentPath, enrollment);
-    }
-    return { pairs: enrollment.pairs };
+    return { keepers, rows };
   }
 
   return app;
@@ -595,16 +712,19 @@ export type App = ReturnType<typeof buildApp>;
 
 async function main() {
   const signer = await loadAdminSigner();
-  const rpcUrl = getRpc(NETWORK);
-  const provider = createProvider(NETWORK, rpcUrl, signer);
+  const rpcUrls = getRpcList(NETWORK);
+  const provider = createProviderFromList(NETWORK, rpcUrls, signer);
   const chainId = await provider.client.getChainId();
-  const geometry = EPOCH_GEOMETRY[chainId];
-  if (!geometry) throw new Error(`no epoch geometry for chain id ${chainId}`);
-  const enrollmentPath =
-    process.env.KEEPER_ENROLLMENT ?? new URL("./keeper-enrollment.json", import.meta.url).pathname;
+  const geometry = geometryFor(chainId);
+  const db = openDb(process.env.KEEPER_DB ?? new URL("./keeper-db.sqlite", import.meta.url).pathname);
+  // the fleet mnemonic for /fund (keeper address derivation) — the manager's
+  // KEEPER_MNEMONIC, same localnet fallback (keeper/keys.ts)
+  const keeperMnemonic =
+    process.env.KEEPER_MNEMONIC?.trim() ||
+    (NETWORK === Network.MonadLocalnet ? HARDIHAT_MNEMONIC : "");
 
   console.log(`\n═══ monad-auto-restake server (elysia) ═══`);
-  console.log(`network ${NETWORK} · chain id ${chainId} · rpc ${rpcUrl}`);
+  console.log(`network ${NETWORK} · chain id ${chainId} · rpc ${rpcUrls.join(", ")}`);
   console.log(`signer/keeper ${signer.address} · port ${PORT}`);
   console.log(
     `faucet ${FAUCET_ENABLED ? `enabled: ${FAUCET_AMOUNT_MON} MON / ${FAUCET_COOLDOWN_SEC}s per address` : "disabled"}`,
@@ -613,10 +733,20 @@ async function main() {
     `rate limit ${RATE_LIMIT_MAX} API / ${RPC_RATE_LIMIT_MAX} rpc req / ${RATE_LIMIT_WINDOW_SEC}s per client IP`,
   );
   console.log(`rpc proxy → ${RPC_PROXY_URLS}`);
-  console.log(`enrollment ${enrollmentPath}`);
+  console.log(`enrollment db ${process.env.KEEPER_DB ?? "scripts/backend/keeper-db.sqlite"}`);
   if (STATIC_DIR) console.log(`static UI ${STATIC_DIR}`);
+  console.log(`fund page ${keeperMnemonic ? "enabled" : "DISABLED — set KEEPER_MNEMONIC for /fund"}`);
 
-  const app = buildApp({ provider, signer, rpcUrl: RPC_PROXY_URLS, enrollmentPath, chainId, geometry });
+  const app = buildApp({
+    provider,
+    signer,
+    rpcUrl: RPC_PROXY_URLS,
+    db,
+    chainId,
+    geometry,
+    keeperMnemonic,
+    keeperPm2Prefix: process.env.KEEPER_PM2_PREFIX ?? "restake-keeper",
+  });
   app.listen({ port: PORT, hostname: "0.0.0.0" });
   console.log(`listening on http://0.0.0.0:${PORT} · docs http://localhost:${PORT}/swagger\n`);
 }

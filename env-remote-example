@@ -9,6 +9,10 @@
 SERVER_NETWORK=MonadTestnet
 KEEPER_NETWORK=MonadTestnet
 # MONAD_TESTNET_RPC_URL=https://testnet-rpc.monad.xyz   # already the default
+# MONAD_TESTNET_RPC_URLS=https://testnet-rpc.monad.xyz,https://monad-testnet.drpc.org
+#   comma-separated RPC list — the backend's own provider and the keepers fail
+#   over from a failed endpoint to a healthy one (the /rpc proxy has its own
+#   list: SERVER_RPC_PROXY_URLS below)
 
 # ── signer ───────────────────────────────────────────────────────────────────
 # fresh throwaway TESTNET key, generated ON the VPS (`cast wallet new`), one
@@ -36,9 +40,45 @@ RPC_RATE_LIMIT_MAX=1000               # per-IP /rpc requests per window — wall
 # ── keeper (scripts/backend/keeper/keeper.ts) ────────────────────────────────
 KEEPER_INTERVAL_MS=10000
 # optional knobs: KEEPER_MAX_COMPOUNDS / KEEPER_RESERVE_MON / KEEPER_MIN_STAKE_MON /
-# KEEPER_MARGIN_BLOCKS / KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY —
-# see keeper.ts header (KEEPER_MIN_STAKE_MON: min active stake to compound, default 5)
+# KEEPER_MARGIN_BLOCKS / KEEPER_COMPOUND_GAS / KEEPER_EPOCH_LENGTH / KEEPER_EPOCH_DELAY /
+# KEEPER_RETRY_MAX / KEEPER_RETRY_BACKOFF_MS / KEEPER_CLAIM_STALE_MS / KEEPER_RETRY_BLOCKS —
+# see keeper.ts header (KEEPER_MIN_STAKE_MON: min active stake to compound, default 5;
+# KEEPER_RETRY_BLOCKS: per-pair scheduling — re-check a skipped pair after N blocks,
+# default epochLength/2, D18)
 KEEPER_MIN_STAKE_MON=5
+
+# ── keeper fleet (D17 — scripts/backend/keeper/manager.ts) ──────────────────
+# The manager spawns/stops keepers under pm2 (hot/cold scheme) and shares this
+# SQLite DB with the server and the keepers. Enrollment lives in the DB — the
+# old keeper-enrollment.json / keeper-state.json files are gone (no migration).
+KEEPER_DB=/root/monad-auto-restake/scripts/backend/keeper-db.sqlite
+# KEEPER_MNEMONIC=                     # REQUIRED off-localnet: a dedicated fleet
+#                                      # mnemonic (NOT the admin seed). The manager
+#                                      # AND the server read it — the server's
+#                                      # unlisted /fund page derives keeper
+#                                      # addresses from it. Derive the keys once,
+#                                      # fund each at the faucet:
+#                                      #   cast wallet import --mnemonic "<phrase>" --derivation-path "m/44'/60'/0'/0/<n>"
+# KEEPER_PM2_PREFIX=restake-keeper     # pm2 name prefix (labels the future cold
+#                                      # keepers on the /fund page)
+# FUND_COLD_PREVIEW=3                  # FLOOR of future fleet keys GET /fund/state
+#                                      # previews; grows with the last plan's coldCount
+#                                      # and any future key already holding a balance
+#                                      # the manager never sends funds on testnet/mainnet.
+# KEEPER_MAX_PAIRS=4000                # fixed override (default 0 = MEASURED: the
+#                                      # estimator derives it from compound round trips)
+# KEEPER_MAX_PAIRS_FLOOR=100           # estimator clamp
+# KEEPER_MAX_PAIRS_CEIL=4000           # estimator clamp
+# KEEPER_UTILIZATION=0.5               # estimator safety margin
+# KEEPER_DELETE_THRESHOLD=0.75         # dissolve: sum < threshold × max × (hot − 1)
+# KEEPER_PM2_PREFIX=restake-keeper     # pm2 names the manager owns
+# KEEPER_LOG_RETAIN_DAYS=30            # retention (D18): raw compound_log rows older
+#                                      # than this are aggregated into compound_summary
+#                                      # (per validator/epoch billing) and deleted
+# KEEPER_PRUNE_BATCH=5000              # rows per prune batch
+# KEEPER_PRUNE_BUDGET=4                # batches per retention pass
+# KEEPER_PRUNE_INTERVAL_MS=3600000     # how often the pass runs
+# MANAGER_INTERVAL_MS=10000
 
 # ── mainnet (later) ──────────────────────────────────────────────────────────
 # SERVER_NETWORK=Monad

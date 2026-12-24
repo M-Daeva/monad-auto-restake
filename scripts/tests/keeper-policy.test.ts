@@ -5,6 +5,7 @@ import { parseEther } from "viem";
 import {
   decide as decideImpl,
   DEFAULT_POLICY,
+  nextDueBlock,
   type EpochInfo,
   type Economics,
   type PairState,
@@ -203,5 +204,46 @@ describe("keeper policy gates", () => {
       economics({ keeperBalance: 0n }),
     );
     expect(d.reason).toBe("not-deployed");
+  });
+});
+
+describe("per-pair scheduling (D18 — nextDueBlock)", () => {
+  // epoch anchor 12_800, length 100 → boundary at 12_900; current block 12_850
+  const e = epoch();
+  const boundary = 12_900n;
+  const retry = 50n;
+
+  it("epoch/interval skips defer to the next boundary", () => {
+    const reasons = [
+      "delay-window",
+      "too-close-to-boundary",
+      "already-compounded-this-epoch",
+      "below-interval",
+    ] as const;
+    for (const reason of reasons) {
+      expect(nextDueBlock({ action: "skip", reason }, e, retry)).toBe(boundary);
+    }
+  });
+
+  it("transient state skips retry after retryBlocks (bounded latency)", () => {
+    const reasons = [
+      "not-deployed",
+      "disabled",
+      "excluded",
+      "no-active-stake",
+      "below-min-stake",
+      "below-dust",
+      "insufficient-keeper-balance",
+      "warm-up",
+    ] as const;
+    for (const reason of reasons) {
+      expect(nextDueBlock({ action: "skip", reason }, e, retry)).toBe(12_850n + retry);
+    }
+  });
+
+  it("an ok decision has no schedule (the caller schedules by the outcome)", () => {
+    expect(nextDueBlock({ action: "compound", reason: "ok" }, e, retry)).toBe(
+      12_850n + retry, // default branch — the caller overrides on submit
+    );
   });
 });

@@ -23,3 +23,18 @@ export function rpcEnvName(network: Network): string {
 export function getRpcFromEnv(network: Network): string | undefined {
   return process.env[rpcEnvName(network)]?.trim() || undefined;
 }
+
+/**
+ * RPC LIST from env: `<NETWORK>_RPC_URLS` (comma-separated) wins, then the
+ * single `<NETWORK>_RPC_URL`. Empty → the caller falls back to the chain's
+ * public default. The backend and keeper fail over across this list
+ * (scripts/common/provider.ts — createProviderFromList).
+ */
+export function getRpcListFromEnv(network: Network): string[] {
+  const raw =
+    process.env[`${rpcEnvName(network)}S`] ?? process.env[rpcEnvName(network)] ?? "";
+  return raw
+    .split(",")
+    .map((url) => url.trim())
+    .filter(Boolean);
+}
