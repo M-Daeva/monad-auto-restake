@@ -70,6 +70,19 @@ describe("keepers registry", () => {
   });
 });
 
+describe("vaults registry (D20)", () => {
+  it("addVault is idempotent and listVaults returns rows oldest-first", () => {
+    db.addVault(VAULT);
+    db.addVault(VAULT);
+    db.addVault(DELEGATOR);
+    const vaults = db.listVaults();
+    expect(vaults).toHaveLength(2);
+    expect(vaults[0].vault).toBe(VAULT.toLowerCase());
+    expect(vaults[1].vault).toBe(DELEGATOR.toLowerCase());
+    expect(vaults[0].firstSeen).toBeGreaterThan(0);
+  });
+});
+
 describe("atomic compound claim", () => {
   const claimArgs = (over: Partial<Parameters<KeeperDb["claimCompound"]>[0]> = {}) => ({
     pairId: 1,

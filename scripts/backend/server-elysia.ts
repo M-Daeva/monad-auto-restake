@@ -1,25 +1,30 @@
 // server-elysia.ts — the UI backend on Elysia (the only backend: the hand-rolled
 // Bun.serve server.ts was deleted after this port was validated on the VPS).
-// Endpoints: faucet, vault deploy/derivation, keeper enrollment, /rpc proxy,
-// static UI — plus swagger docs, helmet headers, per-IP rate limiting and
-// schema-validated bodies (docs/deployment.md §9). Enrollment persists to the
-// keeper SQLite DB (keeper/db.ts — pairs table, keeper = NULL until the
-// keeper manager assigns them; D17).
+// Endpoints: faucet, vault deploy/derivation, the vault registry (enrollment
+// is DERIVED on-chain by the keeper manager — D20), /rpc proxy, static UI —
+// plus swagger docs, helmet headers, per-IP rate limiting and schema-validated
+// bodies (docs/deployment.md §9). The vault registry persists to the keeper
+// SQLite DB (keeper/db.ts — vaults table); the manager derives the pairs
+// table from it (keeper = NULL until it assigns them; D17).
 //
 //   bun run server-elysia
 //
-// Endpoints (identical contract to server.ts):
+// Endpoints:
 //   GET    /info                network, chain id, faucet policy, keeper
 //                               (signer) address, epoch
 //   POST   /faucet              { "address": "0x…" } → drip MON to the address
-//   GET    /vault/address       ?owner=0x… → the owner's per-user vault
+//   GET    /vault/address       ?owner=0x… → the owner's per-user vault (a
+//                               deployed vault is registered for enrollment
+//                               derivation as a side effect — lazy migration)
 //   POST   /vault/deploy        { "owner": "0x…" } → deploy via CREATE2 factory
-//   GET    /enrollment          the keeper's enrollment set (pairs)
-//   POST   /enrollment          { delegator, vault, validatorId, sig } — add a
-//                               pair; sig = the DELEGATOR's EIP-712 signature
-//                               over { op:"add", delegator, vault, validatorId }
-//                               (the wallet signature is the enrollment auth)
-//   DELETE /enrollment          same body, op:"remove" — remove the pair
+//                               (admin pays gas; idempotent; registers the vault)
+//   POST   /vault/register      { "owner": "0x…" } → register a deployed vault
+//                               (deployed elsewhere — demo scripts, a front-run
+//                               deploy). NO signature: registration alone is
+//                               inert, enrollment follows the owner's ON-CHAIN
+//                               state (autoCompoundEnabled + delegations)
+//   GET    /enrollment          the keeper's enrollment set (pairs — derived by
+//                               the manager; read-only here)
 //   POST   /rpc                 JSON-RPC proxy to the chain (VPS deployments)
 //   GET    /fund/state          keeper-fleet funding state (the unlisted
 //                               /fund page — the PAGE owns /fund via the SPA
@@ -74,9 +79,7 @@ import {
   encodeFunctionData,
   formatEther,
   getAddress,
-  isAddress,
   parseEther,
-  recoverTypedDataAddress,
   type Address,
 } from "viem";
 import {
@@ -95,7 +98,7 @@ import { geometryFor } from "./keeper/geometry";
 import { HARDIHAT_MNEMONIC, keeperAddress, keeperName } from "./keeper/keys";
 import { loadAdminSigner } from "./signer.node";
 import { getRpc, getRpcList } from "./utils";
-import { deriveVaultAddress, deployVault, vaultStatus } from "./vault-address";
+import { deployVault, vaultStatus } from "./vault-address";
 
 const NETWORK = (process.env.SERVER_NETWORK as Network) ?? Network.MonadLocalnet;
 const PORT = Number(process.env.SERVER_PORT ?? 8787);
@@ -150,30 +153,14 @@ function makeMutex() {
 
 // ── enrollment ───────────────────────────────────────────────────────────────
 //
-// Mutations are authorized by the DELEGATOR's wallet signature (EIP-712): the
-// vault owner signs the exact op + pair they submit, and the server recovers
-// the signer — the wallet itself is the enrollment permission (no API keys,
-// no admin ssh). The chain id in the domain blocks cross-chain replay; add and
-// remove are idempotent, so replays are harmless.
-//
-// MUST stay in sync with the UI repo (src/vaultFlow.ts) — same sync contract
-// as abis.ts.
-
-export const ENROLLMENT_DOMAIN = {
-  name: "Monad Auto-Restake",
-  version: "1",
-} as const;
-
-export const ENROLLMENT_TYPES = {
-  Enrollment: [
-    { name: "op", type: "string" },
-    { name: "delegator", type: "address" },
-    { name: "vault", type: "address" },
-    { name: "validatorId", type: "uint64" },
-  ],
-} as const;
-
-export type EnrollmentOp = "add" | "remove";
+// The enrollment set is DERIVED from on-chain vault state by the keeper
+// manager (keeper/derive.ts, D20) — the owner's configure/delegate txs are the
+// authorization, so the old EIP-712-signed POST/DELETE /enrollment is gone.
+// This server only maintains the vault REGISTRY (the vaults table): it
+// registers vaults at deploy time and offers the signature-free
+// POST /vault/register for vaults deployed elsewhere. Registration alone is
+// inert — the keeper can only compound pairs whose owner enabled + delegated
+// ON-CHAIN (the same gates compoundFor itself enforces).
 
 interface EnrollmentPair {
   delegator: Address;
@@ -299,16 +286,6 @@ export function buildApp({
 
   /** 40-hex-char address shape; handlers checksum-normalize via getAddress(). */
   const addressSchema = t.String({ pattern: "^0x[0-9a-fA-F]{40}$" });
-  const enrollmentBody = t.Object({
-    delegator: addressSchema,
-    vault: addressSchema,
-    validatorId: t.Number({ minimum: 0, multipleOf: 1 }),
-    // 65-byte EIP-712 signature (64-byte EIP-2098 accepted too)
-    sig: t.String({ pattern: "^0x[0-9a-fA-F]{128,130}$" }),
-  });
-
-  /** Per-app EIP-712 domain: the chain id binds signatures to this network. */
-  const enrollmentDomain = { ...ENROLLMENT_DOMAIN, chainId } as const;
 
   const app = new Elysia()
     .use(
@@ -430,6 +407,11 @@ export function buildApp({
       async ({ query }) => {
         const owner = getAddress(query.owner);
         const status = await vaultStatus(provider, owner);
+        // lazy registry migration (D20): a deployed vault this backend did
+        // not deploy (front-run, demo script, earlier build) joins the
+        // registry the first time anyone looks it up — registration alone is
+        // inert, so no auth is needed here
+        if (status.deployed && status.codeMatches) db.addVault(status.vault);
         return {
           owner: status.owner,
           vault: status.vault,
@@ -460,6 +442,7 @@ export function buildApp({
           /* balance probe failed — proceed; the send error will surface the reason */
         }
         const result = await withTxLock(() => deployVault(NETWORK, owner));
+        db.addVault(result.vault); // registry — the manager derives pairs from it
         return {
           owner,
           vault: result.vault,
@@ -469,19 +452,39 @@ export function buildApp({
       },
       { body: t.Object({ owner: addressSchema }) },
     )
+    .post(
+      "/vault/register",
+      async ({ body, set }) => {
+        const owner = getAddress(body.owner);
+        // registers a DEPLOYED vault that this backend did not deploy (demo
+        // scripts, a front-run deploy). Signature-free by design: the pair
+        // enrollment itself is derived from the OWNER'S on-chain state by the
+        // manager, so a hostile registration can only make the keeper poll a
+        // vault — never compound one the owner did not enable + delegate.
+        const status = await vaultStatus(provider, owner);
+        if (!status.deployed) {
+          set.status = 400;
+          return {
+            error: `vault ${status.vault} is not deployed — deploy it first (POST /vault/deploy)`,
+          };
+        }
+        if (!status.codeMatches) {
+          set.status = 400;
+          return {
+            error: `code at ${status.vault} does not match the canonical vault for ${owner}`,
+          };
+        }
+        db.addVault(status.vault);
+        return { owner, vault: status.vault, registered: true };
+      },
+      { body: t.Object({ owner: addressSchema }) },
+    )
 
     // ── enrollment ─────────────────────────────────────────────────────────
+    // Read-only view of the derived set (the manager owns it — D20). The
+    // wallet-signed POST/DELETE are gone: enable = the owner's on-chain
+    // configure tx, remove = undelegate / pause / setValidatorExcluded.
     .get("/enrollment", () => listEnrollment(db))
-    .post(
-      "/enrollment",
-      ({ body, set }) => mutateEnrollment("add", body, set),
-      { body: enrollmentBody },
-    )
-    .delete(
-      "/enrollment",
-      ({ body, set }) => mutateEnrollment("remove", body, set),
-      { body: enrollmentBody },
-    )
 
     // ── /rpc: JSON-RPC proxy (VPS deployments, docs/deployment.md) ─────────
     .post("/rpc", async ({ request, set }) => {
@@ -697,64 +700,6 @@ export function buildApp({
       });
     }
     return { keepers, rows };
-  }
-
-  /** shared POST/DELETE enrollment logic (vault must be the canonical pair,
-   * and the delegator must have signed the exact op + pair) */
-  async function mutateEnrollment(
-    op: EnrollmentOp,
-    body: { delegator: string; vault: string; validatorId: number; sig: string },
-    set: { status?: number | string },
-  ) {
-    const delegator = getAddress(body.delegator);
-    // every pair is a vault pair: the vault must be the one derived from the
-    // delegator — anything else would enroll a keeper call to the wrong contract
-    const derived = deriveVaultAddress(delegator);
-    if (!isAddress(body.vault)) {
-      set.status = 400;
-      return { error: "need { vault: '0x…' } — the vault derived from the delegator" };
-    }
-    const vault = getAddress(body.vault);
-    if (vault !== derived) {
-      set.status = 400;
-      return {
-        error: `vault ${body.vault} is not the canonical vault for delegator ${delegator} (derived: ${derived})`,
-      };
-    }
-
-    // the delegator's wallet signature over { op, delegator, vault, validatorId }
-    // on THIS chain is the enrollment permission — recover and compare
-    let recovered: Address;
-    try {
-      recovered = await recoverTypedDataAddress({
-        domain: enrollmentDomain,
-        types: ENROLLMENT_TYPES,
-        primaryType: "Enrollment",
-        message: {
-          op,
-          delegator,
-          vault,
-          validatorId: BigInt(body.validatorId),
-        } as const,
-        signature: body.sig as `0x${string}`,
-      });
-    } catch {
-      recovered = "0x0000000000000000000000000000000000000000";
-    }
-    if (recovered.toLowerCase() !== delegator.toLowerCase()) {
-      set.status = 401;
-      return {
-        error: `enrollment signature invalid — the delegator's wallet must sign this ${op} request (EIP-712)`,
-      };
-    }
-    // the keeper DB is the enrollment store (D17): the pair row is idempotent
-    // (UNIQUE triple), and the keeper manager assigns it to a keeper fleet slot
-    if (op === "add") {
-      db.addPair({ delegator, vault, validatorId: body.validatorId });
-    } else {
-      db.removePair(delegator, vault, body.validatorId);
-    }
-    return listEnrollment(db);
   }
 
   return app;

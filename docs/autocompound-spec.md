@@ -235,7 +235,7 @@ Plus the on-chain safety gates: vault deployed (code non-empty — a call to a c
 
 The keeper is not a single process: a **keeper manager** reconciles a pm2-managed fleet against a SQLite DB (the only persistent state — the old enrollment/state JSON files are gone, no migration). All three layers share the DB:
 
-- **`pairs`** — the enrollment set (server-written, UNIQUE triple). A `keeper` column holds the assigned keeper process; NULL = unassigned.
+- **`pairs`** — the enrollment set (UNIQUE triple), **derived from on-chain vault state** (D20): the server registers deployed vaults in a `vaults` table, and the manager syncs each vault's pairs from `autoCompoundEnabled` + `getDelegations(vault)` — the owner's own txs are the authorization, no wallet signature. A `keeper` column holds the assigned keeper process; NULL = unassigned.
 - **`keepers`** — the fleet registry (pm2 name, HD key index, cold/hot role).
 - **`compound_log`** — one row per compound attempt, with an **atomic claim**: `INSERT (pair_id, bucket, keeper, 'in-flight') ON CONFLICT DO NOTHING` — only the keeper whose insert wins submits. Double-compound is impossible, pairs can be re-assigned between keepers at any time (the claim lives in the DB, not in a per-keeper state file), and a crashed keeper's in-flight claim is taken over after a staleness timeout. The row carries denormalized delegator/vault/validator, gas, and duration — the per-validator billing statement for funding V2 (§5).
 - Claim bucket: `epoch:<n>` for the default interval, `win:<floor(block / minIntervalBlocks)>` for sub-epoch restake intervals (§3.2/D12) — a plain per-epoch key would block a pair's second compound within an epoch.
@@ -311,7 +311,7 @@ contract CompoundFunding {
 1. Connect wallet (Rabby, MetaMask — any wallet).
 2. **Deploy** the user's vault: the UI backend sends the CREATE2 factory tx (admin pays gas; idempotent). The address is shown and is the same on every chain.
 3. **Delegate through the vault:** `vault.delegate{value}(validatorId)` — one wallet tx; the MON flows wallet → vault → staking.
-4. **Enable:** `vault.configure(true, periodSeconds)` — one wallet tx; the keeper enrollment is synced (backend `POST /enrollment` with the vault, authorized by the delegator's EIP-712 signature over the exact pair — the wallet itself is the enrollment permission, no API keys).
+4. **Enable:** `vault.configure(true, periodSeconds)` — one wallet tx, and that is the WHOLE enrollment (D20): the keeper manager derives the pair from the vault's on-chain state (`autoCompoundEnabled` + the owner's own delegations). No second signature, no backend call. Removing a pair is equally on-chain: undelegate/withdraw drops it, pause gates it, `setValidatorExcluded` opts one validator out.
 5. Done. Keeper compounds the vault's rewards; the dashboard shows vault stake/balance and compounding history.
 6. **Pause/resume/period:** plain vault txs. **Unstake:** `undelegate` → wait the withdrawal delay → `withdraw` (MON lands in the vault) → `withdrawTo` (back to the wallet). All owner-only.
 
@@ -325,14 +325,15 @@ The precompile resolves delegators by `msg.sender`, so an existing EOA delegatio
 
 | Case | Behavior |
 |---|---|
-| User undelegates all MON | `compoundFor` reverts; keeper drops the pair. |
+| User undelegates all MON | `compoundFor` reverts; the derivation drops the pair from the enrollment set (D20). |
 | Rewards below dust (1 gwei) | Precompile reverts; the dust guard prevents submission. |
 | Validator leaves active set | Delegator account still exists; compounding remains valid. No in-protocol slashing today ([docs](https://docs.monad.xyz/monad-arch/consensus/staking)) — policy unchanged. |
 | Boundary-block race (tx lands in boundary block) | Compound activates n+2, not n+1. Margin M in gate 1 makes this rare; consequence bounded to one epoch of delay. |
 | Reorg / uncle | Monad finality is ~1s; keeper awaits N confirmations before recording. |
 | User pauses mid-flight | Pending tx reverts (or compounds one last time); keeper sees the disabled flag and skips. |
 | Multiple keepers submit concurrently | One succeeds; others revert or compound zero; harmless (INV-5). |
-| Vault not yet deployed but enrolled | Keeper's deployed-check skips; nothing is submitted to a codeless address. |
+| Vault registered but owner never enabled | The derived set stays empty for it; registration alone is inert (D20). |
+| Vault registered while undeployed | The manager's derivation skips it; nothing is submitted to a codeless address. |
 | User sends plain MON to the vault | Lands via `receive()` and is withdrawable by the owner (`withdrawTo`). |
 | Gas price spike | The reserve gate pauses compounding when the keeper balance runs low; the validator tops up or reconsiders funding. |
 

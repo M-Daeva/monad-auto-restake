@@ -8,15 +8,16 @@
 //   1. GET /enrollment → pick a RANDOM pair (FLEET_REMOVE_DELEGATOR targets a
 //      specific delegator instead).
 //   2. If the pair owner's key is available (FLEET_USER_KEY of the fleet-demo
-//      run that created the pair, or FLEET_REMOVE_KEY), do the HONEST flow:
-//      undelegate the vault's full active stake on-chain (owner-only; skip
-//      with FLEET_SKIP_UNDELEGATE=1), then remove the pair via the
-//      delegator-signed DELETE /enrollment.
-//   3. Without the key (pairs enrolled from the UI wallet), fall back to
-//      direct DB removal — a test-harness shortcut, clearly logged. The
-//      manager reacts identically either way: the pair count is what drives
-//      dissolving, and the signed-DELETE path is already covered by the
-//      server tests.
+//      run that created the pair, or FLEET_REMOVE_KEY), do the HONEST flow
+//      (D20): undelegate the vault's full active stake on-chain (owner-only;
+//      skip with FLEET_SKIP_UNDELEGATE=1) — the manager's derivation drops
+//      the pair once the validator leaves the vault's on-chain delegation
+//      list. Poll GET /enrollment for the drop.
+//   3. If the pair survives (the precompile may keep a zero-stake delegation
+//      record, or the owner key is unknown — pairs enrolled from the UI
+//      wallet), fall back to direct DB removal — a test-harness shortcut,
+//      clearly logged. The manager reacts identically either way: the pair
+//      count is what drives dissolving.
 //
 // Watching a keeper actually be DELETED (dissolve) needs the fleet below the
 // trigger: sum(pairs) < KEEPER_DELETE_THRESHOLD × max_pairs × (hot − 1). With
@@ -56,7 +57,6 @@ import {
   type Provider,
 } from "../common";
 import { openDb } from "./keeper/db";
-import { ENROLLMENT_DOMAIN, ENROLLMENT_TYPES } from "./server-elysia";
 import { loadAdminSigner } from "./signer.node";
 import { getRpc } from "./utils";
 
@@ -132,7 +132,7 @@ async function main() {
 
   l(`\n═══ keeper fleet remove test ═══`);
   l(`pair: delegator ${pair.delegator} · vault ${pair.vault} · validator ${pair.validatorId}`);
-  l(`mode: ${haveKey ? "honest (owner key → on-chain undelegate + signed DELETE /enrollment)" : "harness (no owner key → direct DB removal)"}\n`);
+  l(`mode: ${haveKey ? "honest (owner key → on-chain undelegate → derived drop)" : "harness (no owner key → direct DB removal)"}\n`);
 
   // 2. honest path: undelegate the vault's full active stake (owner-only)
   if (haveKey && !SKIP_UNDELEGATE) {
@@ -167,33 +167,35 @@ async function main() {
     l(`1. undelegate: skipped (FLEET_SKIP_UNDELEGATE=1)`);
   }
 
-  // 3. remove the pair from the enrollment set
+  // 3. remove the pair from the enrollment set (D20): the manager's derivation
+  // drops the pair once the validator leaves the vault's on-chain delegation
+  // list — poll for it (derivation throttle ≤ KEEPER_DERIVE_INTERVAL_MS)
+  const isGone = async (): Promise<number> => {
+    const res = await fetch(`${SERVER_URL}/enrollment`);
+    if (!res.ok) throw new Error(`GET /enrollment: ${res.status} ${await res.text()}`);
+    const { pairs } = (await res.json()) as { pairs: Pair[] };
+    return pairs.filter(
+      (p) => p.delegator === pair.delegator && p.vault === pair.vault && p.validatorId === pair.validatorId,
+    ).length;
+  };
+
   if (haveKey) {
-    l(`2. enrollment remove (delegator's EIP-712 signature) …`);
-    const signature = await account!.signTypedData({
-      domain: { ...ENROLLMENT_DOMAIN, chainId },
-      types: ENROLLMENT_TYPES,
-      primaryType: "Enrollment",
-      message: {
-        op: "remove",
-        delegator: pair.delegator,
-        vault: pair.vault,
-        validatorId: BigInt(pair.validatorId),
-      },
-    });
-    const del = await fetch(`${SERVER_URL}/enrollment`, {
-      method: "DELETE",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        delegator: pair.delegator,
-        vault: pair.vault,
-        validatorId: pair.validatorId,
-        sig: signature,
-      }),
-    });
-    if (!del.ok) throw new Error(`DELETE /enrollment: ${del.status} ${await del.text()}`);
-    const left = (await del.json()) as { pairs: unknown[] };
-    l(`   removed — ${left.pairs.length} pair(s) left in the keeper DB`);
+    l(`2. enrollment remove (derived — waiting for the manager) …`);
+    const deadline = Date.now() + 45_000;
+    while ((await isGone()) > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+    }
+    if ((await isGone()) === 0) {
+      l(`   removed — the on-chain undelegate dropped the pair from the derived set`);
+    } else {
+      l(`   pair still enrolled after 45 s (the precompile may keep a zero-stake`);
+      l(`   delegation record) — falling back to direct DB removal`);
+      const dbPath = process.env.KEEPER_DB ?? path.join(ROOT, "scripts/backend/keeper-db.sqlite");
+      const db = openDb(dbPath);
+      db.removePair(pair.delegator, pair.vault, pair.validatorId);
+      db.close();
+      l(`   pair row deleted directly from ${dbPath} (harness shortcut — the manager reacts identically)`);
+    }
   } else {
     const dbPath = process.env.KEEPER_DB ?? path.join(ROOT, "scripts/backend/keeper-db.sqlite");
     const db = openDb(dbPath);

@@ -3,14 +3,19 @@
 // / ecosystem.local.config.cjs — pm2 is used EVEN FOR LOCALNET TESTS, the
 // user's requirement). Every loop it:
 //
+//   0. derives the enrollment set from on-chain vault state (D20, keeper/
+//      derive.ts, throttled per vault by KEEPER_DERIVE_INTERVAL_MS): every
+//      registered vault contributes its delegation pairs while
+//      autoCompoundEnabled is true on-chain — the owner's own txs are the
+//      enrollment authorization, no wallet signature;
 //   1. estimates max_pairs_per_keeper from the measured compound round-trip
 //      times (compound_log.duration_ms → EMA → epoch seconds ÷ round trip ×
 //      utilization, clamped) — the "how many pairs per keeper" answer is a
 //      MEASUREMENT, not a guess;
-//   2. allocates each unassigned pair (server-enrolled) to the hot keeper
-//      with the fewest pairs; when every hot keeper is at capacity the pair
-//      lands on the ALREADY RUNNING cold keeper (it becomes hot) and a NEW
-//      cold keeper is spawned in the background — a failed spawn only
+//   2. allocates each unassigned pair (derived, keeper = NULL) to the hot
+//      keeper with the fewest pairs; when every hot keeper is at capacity the
+//      pair lands on the ALREADY RUNNING cold keeper (it becomes hot) and a
+//      NEW cold keeper is spawned in the background — a failed spawn only
 //      degrades the cold invariant, never service;
 //   3. dissolves a hot keeper when
 //          sum(pairs over hot keepers) < KEEPER_DELETE_THRESHOLD × max × (hot − 1)
@@ -50,16 +55,20 @@
 //   KEEPER_PRUNE_BATCH        rows per prune batch (default 5_000)
 //   KEEPER_PRUNE_BUDGET       batches per retention pass (default 4)
 //   KEEPER_PRUNE_INTERVAL_MS  how often the pass runs (default 3_600_000)
+//   KEEPER_DERIVE_INTERVAL_MS per-vault enrollment derivation throttle
+//                             (default 30_000 — delegation sets change rarely;
+//                             the first derivation of a vault is immediate)
 //   MANAGER_INTERVAL_MS       reconcile interval (default 10_000)
 //   MONAD_*_RPC_URLS          RPC list (passed through to keepers)
 import path from "node:path";
 import pm2 from "pm2";
 import { mnemonicToAccount, privateKeyToAccount } from "viem/accounts";
-import { bytesToHex, formatEther, parseEther, type Hex } from "viem";
+import { bytesToHex, formatEther, parseEther, type Address, type Hex } from "viem";
 import { createProviderFromList, handleTx, l, Network, wait, waitForBalanceVisibility } from "../../common";
 import { loadAdminSigner } from "../signer.node";
 import { getRpcList } from "../utils";
 import { openDb, type KeeperDb, type KeeperRow } from "./db";
+import { onChainReads, syncVaultPairs } from "./derive";
 import { FALLBACK_BPS, geometryFor, measureCadence } from "./geometry";
 import { HARDIHAT_MNEMONIC, keeperName } from "./keys";
 import {
@@ -89,6 +98,7 @@ const PM2_PREFIX = process.env.KEEPER_PM2_PREFIX ?? "restake-keeper";
 const FUND_TOPUP_MON = Number(process.env.KEEPER_FUND_TOPUP_MON ?? 20);
 const FUND_AMOUNT_MON = Number(process.env.KEEPER_FUND_AMOUNT_MON ?? 100);
 const INTERVAL_MS = Number(process.env.MANAGER_INTERVAL_MS ?? 10_000);
+const DERIVE_INTERVAL_MS = Number(process.env.KEEPER_DERIVE_INTERVAL_MS ?? 30_000);
 const EPOCH_GEOMETRY_OVERRIDE = Number(process.env.KEEPER_EPOCH_LENGTH ?? 0);
 // retention (D18): raw compound_log rows older than this age into
 // compound_summary aggregates and are deleted (the latest done row per pair
@@ -200,6 +210,7 @@ async function main() {
     lastKeys: new Map<string, Hex>(), // keeper name → private key (no re-derive per loop)
     lastMaxPairs: null,
     lastPruneAt: 0,
+    lastDerive: new Map<string, number>(), // vault → last derivation ms
   };
 
   for (;;) {
@@ -224,6 +235,8 @@ interface ReconcileDeps {
   lastMaxPairs: number | null;
   /** wall clock of the last retention pass (0 = run on the first reconcile) */
   lastPruneAt: number;
+  /** vault → wall clock of its last enrollment derivation (D20 throttle) */
+  lastDerive: Map<string, number>;
 }
 
 async function reconcile(
@@ -233,6 +246,25 @@ async function reconcile(
 ) {
   const { chainId, epochLength, fallbackBps } = deps;
   const admin = provider.signer;
+
+  // ── 0. derive the enrollment set from on-chain vault state (D20) ─────────
+  // Every registered vault contributes its delegation pairs while the owner's
+  // autoCompoundEnabled is true ON-CHAIN — the owner's own txs are the
+  // authorization (the old EIP-712-signed POST /enrollment is gone). Throttled
+  // per vault: delegation sets change rarely, and each sync is ~4 chain reads.
+  const reads = onChainReads(provider);
+  for (const v of db.listVaults()) {
+    if (Date.now() - (deps.lastDerive.get(v.vault) ?? 0) < DERIVE_INTERVAL_MS) continue;
+    deps.lastDerive.set(v.vault, Date.now());
+    try {
+      const result = await syncVaultPairs(db, v.vault as Address, reads);
+      if (result.added > 0 || result.removed > 0) {
+        l(`derived ${v.vault.slice(0, 12)}…: +${result.added} pair(s), −${result.removed} (chain state)`);
+      }
+    } catch (error) {
+      l(`derive ${v.vault.slice(0, 12)}… failed (will retry): ${(error as Error).message.split("\n")[0]}`);
+    }
+  }
 
   // ── 1. pairs-per-keeper estimate from measured round trips ────────────────
   const block = await provider.client.getBlockNumber();
@@ -286,7 +318,7 @@ async function reconcile(
     loads.push({ name: cold.name, everHot: false, pairs: 0 });
   }
 
-  // ── 4. allocate unassigned pairs (server-enrolled, keeper = NULL) ─────────
+  // ── 4. allocate unassigned pairs (derived, keeper = NULL) ─────────────────
   const unassigned = pairs.filter((p) => p.keeper === null);
   for (const pair of unassigned) {
     const decision = allocateNewPair(loads, maxPairs);

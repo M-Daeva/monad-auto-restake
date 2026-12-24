@@ -362,8 +362,12 @@ async function main() {
 
   if (process.env.VAULT_KEEP_DELEGATED === "1") {
     l("\n8b. SKIPPED (VAULT_KEEP_DELEGATED=1) — vault left enabled for the keeper.");
-    l(`   enroll via the server (wallet-signed): POST /enrollment { "delegator": "${user.address}", "vault": "${vault}", "validatorId": ${VALIDATOR_ID} }`);
-    l(`   → the pair lands in the keeper DB (keeper-db.sqlite); the keeper manager`);
+    l(`   enrollment is DERIVED from chain state (D20) — just register the vault`);
+    l(`   (no signature) and the manager derives the pair from enabled + delegations:`);
+    l(`   curl -X POST http://127.0.0.1:8790/vault/register \\`);
+    l(`        -H 'content-type: application/json' \\`);
+    l(`        -d '{"owner": "${user.address}"}'`);
+    l(`   → the manager derives the pair into the keeper DB (keeper-db.sqlite) and`);
     l(`   assigns it to the fleet (pm2 start ecosystem.local.config.cjs first)\n`);
     process.exit(0);
   }

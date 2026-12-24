@@ -1,16 +1,20 @@
 // fleet-demo.ts — live localnet test of the keeper FLEET (D17): enroll a real
-// pair through the server's API and watch the manager + keeper fleet pick it
-// up over pm2. This is the repeatable localnet verification of the scaling
-// stack — run it with the chain AND the pm2 stack up:
+// pair and watch the manager + keeper fleet pick it up over pm2. This is the
+// repeatable localnet verification of the scaling stack — run it with the
+// chain AND the pm2 stack up:
 //
 //   bash scripts/localnet.sh start
 //   pm2 start ecosystem.local.config.cjs
 //   bun run fleet-demo
-//   pm2 logs   # manager assigns → cold keeper absorbs (new cold spawned) → compound
+//   pm2 logs   # manager derives the pair → assigns → cold keeper absorbs
+//              # (new cold spawned) → compound
 //
 // The script does what the UI does for one user: faucet → vault deploy (server,
-// admin pays gas) → delegate 10 MON through the vault → configure(true, 0) →
-// wallet-signed enrollment POST. Then it exits — the fleet does the rest.
+// admin pays gas — this REGISTERS the vault) → delegate 10 MON through the
+// vault → configure(true, 0). That is the WHOLE enrollment (D20): the manager
+// derives the pair from the vault's on-chain state — no signature, no second
+// wallet interaction. The script then polls GET /enrollment until the manager
+// picks it up. Then it exits — the fleet does the rest.
 //
 // Env:
 //   FLEET_SERVER_URL   backend base URL (default http://127.0.0.1:8790 — the
@@ -25,7 +29,6 @@ import {
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createProvider, handleTx, l, Network, autoCompoundVaultAbi } from "../common";
-import { ENROLLMENT_DOMAIN, ENROLLMENT_TYPES } from "./server-elysia";
 import { loadAdminSigner } from "./signer.node";
 import { getRpc } from "./utils";
 import { deriveVaultAddress } from "./vault-address";
@@ -95,22 +98,26 @@ async function main() {
   );
   l(`   enabled — tx ${configureReceipt.transactionHash}`);
 
-  // 5. wallet-signed enrollment (the signature IS the permission — no API keys)
-  l(`5. enrollment (delegator's EIP-712 signature) …`);
-  const signature = await user.signTypedData({
-    domain: { ...ENROLLMENT_DOMAIN, chainId },
-    types: ENROLLMENT_TYPES,
-    primaryType: "Enrollment",
-    message: { op: "add", delegator: user.address, vault, validatorId: BigInt(VALIDATOR_ID) },
-  });
-  const enroll = await fetch(`${SERVER_URL}/enrollment`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ delegator: user.address, vault, validatorId: VALIDATOR_ID, sig: signature }),
-  });
-  if (!enroll.ok) throw new Error(`enrollment: ${enroll.status} ${await enroll.text()}`);
-  const pairs = (await enroll.json()) as { pairs: unknown[] };
-  l(`   enrolled — ${pairs.pairs.length} pair(s) in the keeper DB (unassigned until the manager picks it up)`);
+  // 5. enrollment is DERIVED (D20): the manager reads the vault's on-chain
+  // state (enabled + delegations) and writes the pair itself — poll until it
+  // lands (first derivation is immediate, manager reconcile ≤ 10 s)
+  l(`5. enrollment (derived from chain state by the manager) …`);
+  const deadline = Date.now() + 45_000;
+  let pairCount = 0;
+  while (Date.now() < deadline) {
+    const enroll = await fetch(`${SERVER_URL}/enrollment`);
+    if (!enroll.ok) throw new Error(`GET /enrollment: ${enroll.status} ${await enroll.text()}`);
+    const pairs = (await enroll.json()) as { pairs: { vault: string; validatorId: number }[] };
+    pairCount = pairs.pairs.length;
+    if (pairCount > 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+  }
+  if (pairCount === 0) {
+    throw new Error(
+      "enrollment pair did not appear within 45 s — is the keeper manager running (pm2 start ecosystem.local.config.cjs)?",
+    );
+  }
+  l(`   enrolled — ${pairCount} pair(s) in the keeper DB (unassigned until the manager picks it up)`);
 
   l(`\n═══ done — now watch the fleet ═══`);
   l(`   pm2 logs restake-manager    # "assigned 0x… → restake-keeper-1 … cold keeper consumed, spawning a new one"`);

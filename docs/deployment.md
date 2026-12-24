@@ -20,7 +20,7 @@ flowchart LR
     Edge --> Server["server (SERVER_PORT)<br/>(API · /rpc proxy · static UI)"]
     Keeper["keeper loop"] -- "https" --> Chain["Monad testnet<br/>public RPC"]
     Server -- "https (rpc proxy upstream)" --> Chain
-    Server -. "enrollment.json (shared)" .-> Keeper
+    Server -. "vault registry (SQLite, shared)" .-> Keeper
     linkStyle default stroke:green
 ```
 
@@ -119,12 +119,12 @@ pm2 logs restake-server
 
 | process | what it runs | notes |
 |---|---|---|
-| `restake-server` | `bun run server-elysia` | API + `/rpc` + static UI + swagger at `/swagger`; faucet disabled on testnet by design; enrollment writes to the keeper SQLite DB |
+| `restake-server` | `bun run server-elysia` | API + `/rpc` + static UI + swagger at `/swagger`; faucet disabled on testnet by design; keeps the vault registry in the keeper SQLite DB |
 | `restake-manager` | `bun run keeper-manager` | reconciles the keeper fleet (D17): spawns/stops `restake-keeper-*` processes via the pm2 API, allocates pairs, estimates pairs-per-keeper from measured compound round trips |
 
 The server, manager and keepers share one **SQLite DB** (`KEEPER_DB`, default `scripts/backend/keeper-db.sqlite`; WAL). The old `keeper-enrollment.json` / `keeper-state.json` files are **gone** (D17, no migration). The whole fleet story is §13.
 
-Enrollment mutations (`POST`/`DELETE /enrollment`) require the **delegator's EIP-712 signature** over the exact op + pair — the vault owner's wallet is the enrollment permission (see the `server-elysia.ts` header). The signature is checked before anything is written; the pair lands in the DB unassigned and the manager hands it to a keeper.
+**Enrollment is derived from chain state (D20) — no wallet signature, no second tx.** The server keeps only a **vault registry** (`vaults` table; written at `POST /vault/deploy`, lazily by `GET /vault/address`, or explicitly via the signature-free `POST /vault/register` for vaults deployed elsewhere — registration alone is inert). The manager derives the `pairs` table from each registered vault's on-chain state every `KEEPER_DERIVE_INTERVAL_MS` (default 30 s): while `autoCompoundEnabled` is true, each validator in `getDelegations(vault)` becomes a pair (delegator = the vault's immutable `owner()`). Enable = the owner's single `configure(true, period)` tx; remove = undelegate/withdraw (the pair drops out), pause (the keeper's `disabled` gate skips it), or `setValidatorExcluded` (on-chain opt-out). The old EIP-712-signed `POST`/`DELETE /enrollment` are gone; `GET /enrollment` remains as the read-only view.
 
 ## 7. TLS (Caddy)
 
@@ -228,12 +228,12 @@ The repo's demo scripts run the complete staking lifecycle against the real chai
 
    ```bash
    VALIDATOR_ID=282 VAULT_KEEP_DELEGATED=1 bun run vault-demo
-   # then enroll the printed pair through the UI's enable flow — POST /enrollment
-   # needs the delegator's EIP-712 signature, which a demo script can't produce
-   # (the UI enable flow signs it). The pair lands in the keeper DB; the manager
-   # assigns it to the fleet (§13). Localnet only: `bun run fleet-demo` does the
-   # whole enroll flow for a fresh key and is the repeatable fleet test.
+   # then register the vault (no signature needed — D20): the manager derives
+   # the pair from the vault's on-chain state (enabled + delegations) and
+   # assigns it to the fleet (§13).
+   curl -X POST http://<server>/vault/register -H 'content-type: application/json' -d '{"owner": "0x…"}'
    ```
+   Localnet only: `bun run fleet-demo` does the whole enroll flow for a fresh key and is the repeatable fleet test.
 
 5. **Watch the keeper compound it.** The keeper log shows the gate decisions per pair and the compound confirmation (`✓ compounded … FEE-CLAIM …`). On testnet the keeper compounds any enrolled position with ≥ 5 MON active stake (`KEEPER_MIN_STAKE_MON`, D16) outside the delay window — use `VAULT_STAKE_MON=5` or more so the pair also passes the VPS keeper's min-stake gate.
 6. **Verify on the explorer.** The vault's stake on the validator's [MonadVision page](https://testnet.monadvision.com/validator/0xB906428D4Bd932C582A75b43B69AA4e8D12BE22A) (keyed by its listing address — it shows ID 282) grows by the compounded rewards; tx links: `https://testnet.monadscan.com/tx/<hash>`.
@@ -284,7 +284,8 @@ The old manual sharding (JSON files + jq + cron) is **gone**. One process — `r
 
 **The scheme (hot/cold, the user's rule).** The fleet = N **hot** keepers (they have handled pairs) + exactly 1 **cold** keeper (never handled any — pre-spawned and running, so fleet growth never waits on a spawn: the new pair lands on the running cold keeper, which becomes hot, and a new cold keeper is spawned in the background; a failed spawn only degrades the cold invariant, never service).
 
-- **Allocation:** each server-enrolled pair (unassigned in the DB) goes to the **hot keeper with the fewest pairs**. When every hot keeper is at `max_pairs_per_keeper`, the cold keeper absorbs it.
+- **Enrollment derivation (D20):** the `pairs` table is derived from on-chain vault state — the server keeps a vault registry, and the manager syncs each vault's pairs (enabled → its `getDelegations` validators; undelegated validators drop out), throttled per vault (`KEEPER_DERIVE_INTERVAL_MS`, default 30 s). No wallet signature: the owner's configure/delegate txs ARE the authorization.
+- **Allocation:** each derived pair (unassigned in the DB) goes to the **hot keeper with the fewest pairs**. When every hot keeper is at `max_pairs_per_keeper`, the cold keeper absorbs it.
 - **Dissolve:** a hot keeper is removed when `sum(pairs over hot keepers) < KEEPER_DELETE_THRESHOLD × max_pairs × (hot_count − 1)` — the smallest hot keeper is dissolved and its pairs redistributed lowest-first. (Worked examples with max 4,000 / threshold 0.75 are asserted verbatim in `scripts/tests/keeper-fleet.test.ts`.)
 - **Atomic claims:** before submitting, a keeper inserts `(pair_id, bucket)` into `compound_log` (`ON CONFLICT DO NOTHING`) — only the winner proceeds, so double-compounding is impossible and pairs can be re-assigned between keepers at any time. A crashed keeper's in-flight claim is taken over after `KEEPER_CLAIM_STALE_MS`.
 - **Pairs per keeper — measured, not guessed:** the manager computes `max_pairs = epoch_seconds ÷ round_trip_EMA × KEEPER_UTILIZATION` (EMA over `compound_log.duration_ms`; clamps `KEEPER_MAX_PAIRS_FLOOR`..`KEEPER_MAX_PAIRS_CEIL`, defaults 100..4,000). A fixed `KEEPER_MAX_PAIRS` overrides the estimator.
@@ -315,7 +316,7 @@ bash scripts/localnet.sh stop             # … then the chain (clears the keepe
 
 The keeper SQLite DB is app state tied to the chain: `stop`'s genesis reset clears it automatically (`KEEPER_DB`-aware; it refuses while restake pm2 processes are still online — that's why the teardown order above is pm2 first). `pause` and `start` preserve the DB, including across WSL reboots (Docker volumes intact = chain state intact).
 
-Watching a keeper actually be DELETED (dissolve) needs the fleet below the trigger `sum < threshold × max × (hot − 1)` — with default knobs (max ≥ 100) a handful of localnet pairs never dissolves. Test it with the manager knobs (see `fleet-demo-remove.ts` header): restart the manager with `KEEPER_MAX_PAIRS=1 KEEPER_DELETE_THRESHOLD=2`, enroll two pairs, remove one.
+Watching a keeper actually be DELETED (dissolve) needs the fleet below the trigger `sum < threshold × max × (hot − 1)` — with default knobs (max ≥ 100) a handful of localnet pairs never dissolves. Test it with the manager knobs (see `fleet-demo-remove.ts` header): restart the manager with `KEEPER_MAX_PAIRS=1 KEEPER_DELETE_THRESHOLD=2`, create two pairs (`fleet-demo` twice with different `FLEET_USER_KEY`), remove one.
 
 `pm2 save && pm2 startup` (§6) are **VPS-only boot-survival steps** — not part of localnet testing. On the dev machine they'd resurrect the pm2 stack on every boot against a chain that isn't running (solonet is Docker, not pm2-managed), so skip them locally; `pm2 cleardump` undoes an accidental `pm2 save`.
 

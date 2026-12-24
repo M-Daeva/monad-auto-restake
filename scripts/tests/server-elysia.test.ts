@@ -2,40 +2,40 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseEther, type Address } from "viem";
+import { encodeFunctionResult, parseEther, type Address } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { Network, type Provider, type TxSigner } from "../common";
+import { autoCompoundVaultAbi, Network, type Provider, type TxSigner } from "../common";
 import { openDb, type KeeperDb } from "../backend/keeper/db";
 import { HARDIHAT_MNEMONIC, keeperAddress } from "../backend/keeper/keys";
-import {
-  buildApp,
-  ENROLLMENT_DOMAIN,
-  ENROLLMENT_TYPES,
-  type App,
-  type EnrollmentOp,
-} from "../backend/server-elysia";
+import { buildApp, type App } from "../backend/server-elysia";
 import { deriveVaultAddress } from "../backend/vault-address";
 
 const KEEPER = "0x1111111111111111111111111111111111111111" as Address;
-// the delegator in the tests is a real key so enrollment sigs can be produced
 const USER_ACCOUNT = privateKeyToAccount(("0x" + "42".repeat(32)) as `0x${string}`);
 const USER = USER_ACCOUNT.address;
 const RPC_URL = "http://rpc.local";
 const CHAIN_ID = 20143; // Monad solonet
 const GEOMETRY = { length: 100, delay: 50 };
 
-/** The delegator signs the exact enrollment op + pair (server-side shape). */
-async function signEnrollment(
-  op: EnrollmentOp,
-  body: { delegator: Address; vault: Address; validatorId: number },
-  chainId: number = CHAIN_ID,
-) {
-  return USER_ACCOUNT.signTypedData({
-    domain: { ...ENROLLMENT_DOMAIN, chainId },
-    types: ENROLLMENT_TYPES,
-    primaryType: "Enrollment",
-    message: { op, ...body, validatorId: BigInt(body.validatorId) },
-  });
+/** Encoded owner() answer — a "deployed, canonical" vault read. */
+const OWNER_DATA = encodeFunctionResult({
+  abi: autoCompoundVaultAbi,
+  functionName: "owner",
+  result: USER,
+});
+
+/** Provider stub for a DEPLOYED canonical vault (getCode non-empty, owner() ok). */
+function deployedVaultProvider(): Provider {
+  return {
+    network: Network.MonadLocalnet,
+    client: {
+      getBlockNumber: async () => 123n,
+      getCode: async ({ address }: { address: Address }) =>
+        address === deriveVaultAddress(USER) ? "0x6000" : "0x",
+      call: async () => ({ data: OWNER_DATA }),
+      getBalance: async () => 0n,
+    },
+  } as unknown as Provider;
 }
 
 /** Chain-touching client stub — enough for /info and vaultStatus reads. */
@@ -161,116 +161,99 @@ describe("server-elysia", () => {
     expect((await res.json()).error).toBeTruthy();
   });
 
-  it("enrollment: add is idempotent, requires the canonical vault, and remove empties", async () => {
-    const canonical = deriveVaultAddress(USER);
-    const signed = async (op: EnrollmentOp) => ({
-      delegator: USER,
-      vault: canonical,
-      validatorId: 1,
-      sig: await signEnrollment(op, { delegator: USER, vault: canonical, validatorId: 1 }),
+  it("POST /vault/register registers a deployed vault (no signature needed)", async () => {
+    const app_ = buildApp({
+      provider: deployedVaultProvider(),
+      signer: fakeSigner,
+      rpcUrl: RPC_URL,
+      db,
+      chainId: CHAIN_ID,
+      geometry: GEOMETRY,
     });
+    const res = await app_.handle(request("POST", "/vault/register", { owner: USER }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ owner: USER, vault: deriveVaultAddress(USER), registered: true });
 
-    const added = await app.handle(request("POST", "/enrollment", await signed("add")));
-    expect(added.status).toBe(200);
-    expect((await added.json()).pairs).toHaveLength(1);
-    // the pair is persisted in the keeper DB, unassigned until the manager
-    // allocates it to a keeper
-    expect(db.listPairs()).toHaveLength(1);
-    expect(db.listPairs()[0].keeper).toBeNull();
+    // the vault lands in the registry — idempotent on a second call
+    expect(db.listVaults()).toHaveLength(1);
+    expect(db.listVaults()[0].vault).toBe(deriveVaultAddress(USER).toLowerCase());
+    await app_.handle(request("POST", "/vault/register", { owner: USER }));
+    expect(db.listVaults()).toHaveLength(1);
 
-    // same pair again → no duplicate
-    const again = await app.handle(request("POST", "/enrollment", await signed("add")));
-    expect(again.status).toBe(200);
-    expect((await again.json()).pairs).toHaveLength(1);
-
-    // a vault that is not the derived one → 400, nothing written
-    const wrong = await app.handle(
-      request("POST", "/enrollment", { ...(await signed("add")), vault: KEEPER }),
-    );
-    expect(wrong.status).toBe(400);
-    expect((await wrong.json()).error).toContain("canonical");
-    expect((await app.handle(request("GET", "/enrollment")).then((r) => r.json())).pairs).toHaveLength(1);
-
-    const removed = await app.handle(request("DELETE", "/enrollment", await signed("remove")));
-    expect(removed.status).toBe(200);
-    expect((await removed.json()).pairs).toHaveLength(0);
+    // registration alone is INERT: no pairs appear — the manager derives
+    // them from the vault's on-chain state (keeper-derive.test.ts)
+    expect(db.listPairs()).toHaveLength(0);
   });
 
-  it("POST /enrollment without a signature is rejected by the body schema", async () => {
-    const res = await app.handle(
-      request("POST", "/enrollment", {
-        delegator: USER,
-        vault: deriveVaultAddress(USER),
-        validatorId: 1,
-      }),
-    );
+  it("POST /vault/register rejects an undeployed vault (400)", async () => {
+    // the default app's fakeProvider reports getCode "0x" → not deployed
+    const res = await app.handle(request("POST", "/vault/register", { owner: USER }));
     expect(res.status).toBe(400);
-    expect((await res.json()).error).toBeTruthy();
+    expect((await res.json()).error).toContain("not deployed");
+    expect(db.listVaults()).toHaveLength(0);
   });
 
-  it("POST /enrollment rejects a signature by a stranger (401)", async () => {
-    const canonical = deriveVaultAddress(USER);
-    const stranger = privateKeyToAccount(("0x" + "43".repeat(32)) as `0x${string}`);
-    const res = await app.handle(
-      request("POST", "/enrollment", {
-        delegator: USER,
-        vault: canonical,
-        validatorId: 1,
-        sig: await stranger.signTypedData({
-          domain: { ...ENROLLMENT_DOMAIN, chainId: CHAIN_ID },
-          types: ENROLLMENT_TYPES,
-          primaryType: "Enrollment",
-          message: { op: "add", delegator: USER, vault: canonical, validatorId: 1n },
-        }),
-      }),
-    );
-    expect(res.status).toBe(401);
-    expect((await res.json()).error).toContain("signature");
-    expect((await app.handle(request("GET", "/enrollment")).then((r) => r.json())).pairs).toHaveLength(0);
-  });
-
-  it("POST /enrollment rejects a signature over op remove (401)", async () => {
-    const canonical = deriveVaultAddress(USER);
-    const res = await app.handle(
-      request("POST", "/enrollment", {
-        delegator: USER,
-        vault: canonical,
-        validatorId: 1,
-        sig: await signEnrollment("remove", { delegator: USER, vault: canonical, validatorId: 1 }),
-      }),
-    );
-    expect(res.status).toBe(401);
-  });
-
-  it("POST /enrollment rejects a signature made for another chain (401)", async () => {
-    const canonical = deriveVaultAddress(USER);
-    const res = await app.handle(
-      request("POST", "/enrollment", {
-        delegator: USER,
-        vault: canonical,
-        validatorId: 1,
-        sig: await signEnrollment(
-          "add",
-          { delegator: USER, vault: canonical, validatorId: 1 },
-          CHAIN_ID + 1,
-        ),
-      }),
-    );
-    expect(res.status).toBe(401);
-  });
-
-  it("POST /enrollment rejects a non-integer validatorId", async () => {
-    const canonical = deriveVaultAddress(USER);
-    const res = await app.handle(
-      request("POST", "/enrollment", {
-        delegator: USER,
-        vault: canonical,
-        validatorId: 1.5,
-        sig: await signEnrollment("add", { delegator: USER, vault: canonical, validatorId: 1 }),
-      }),
-    );
+  it("POST /vault/register rejects code that is not the canonical vault (400)", async () => {
+    const provider = {
+      ...deployedVaultProvider(),
+      client: {
+        ...deployedVaultProvider().client,
+        // owner() reads garbage — the canonical check must fail
+        call: async () => ({ data: "0x0000000000000000000000000000000000000000" as `0x${string}` }),
+      },
+    } as unknown as Provider;
+    const app_ = buildApp({
+      provider,
+      signer: fakeSigner,
+      rpcUrl: RPC_URL,
+      db,
+      chainId: CHAIN_ID,
+      geometry: GEOMETRY,
+    });
+    const res = await app_.handle(request("POST", "/vault/register", { owner: USER }));
     expect(res.status).toBe(400);
-    expect((await res.json()).error).toBeTruthy();
+    expect((await res.json()).error).toContain("canonical");
+    expect(db.listVaults()).toHaveLength(0);
+  });
+
+  it("GET /vault/address lazily registers an already-deployed vault", async () => {
+    const app_ = buildApp({
+      provider: deployedVaultProvider(),
+      signer: fakeSigner,
+      rpcUrl: RPC_URL,
+      db,
+      chainId: CHAIN_ID,
+      geometry: GEOMETRY,
+    });
+    const res = await app_.handle(request("GET", `/vault/address?owner=${USER}`));
+    expect(res.status).toBe(200);
+    const status = await res.json();
+    expect(status.deployed).toBe(true);
+    expect(status.codeMatches).toBe(true);
+    // the lookup itself joined the vault to the registry (lazy migration —
+    // vaults deployed before D20 or by a front-runner)
+    expect(db.listVaults()).toHaveLength(1);
+  });
+
+  it("GET /vault/address does NOT register an undeployed vault", async () => {
+    const res = await app.handle(request("GET", `/vault/address?owner=${USER}`));
+    expect(res.status).toBe(200);
+    expect(db.listVaults()).toHaveLength(0);
+  });
+
+  it("enrollment is read-only now: POST/DELETE /enrollment are gone, GET lists derived pairs", async () => {
+    // the pairs table is derived by the keeper manager (D20) — the server
+    // only exposes it
+    const post = await app.handle(request("POST", "/enrollment", { owner: USER }));
+    expect(post.status).toBe(404);
+
+    db.addPair({ delegator: USER, vault: deriveVaultAddress(USER), validatorId: 282 });
+    const res = await app.handle(request("GET", "/enrollment"));
+    expect(res.status).toBe(200);
+    const { pairs } = await res.json();
+    expect(pairs).toEqual([
+      { delegator: USER.toLowerCase(), vault: deriveVaultAddress(USER).toLowerCase(), validatorId: 282 },
+    ]);
   });
 
   it("POST /rpc forwards JSON-RPC to the upstream and passes the response through", async () => {

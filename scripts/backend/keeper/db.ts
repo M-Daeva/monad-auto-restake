@@ -10,7 +10,11 @@
 // Tables:
 //   pairs         — the enrollment set: one row per (delegator, vault, validator).
 //                   `keeper` = the assigned keeper process name; NULL = unassigned
-//                   (the keeper manager allocates). Written by the UI backend.
+//                   (the keeper manager allocates). DERIVED from on-chain vault
+//                   state by the manager (D20) — no wallet signature anymore.
+//   vaults        — the vault registry: every deployed vault the backend knows
+//                   (server-written at deploy/register; registration alone is
+//                   inert — enrollment follows on-chain owner state only).
 //   keepers       — the keeper fleet registry: pm2 process name, HD key index,
 //                   role (cold/hot). `ever_hot` distinguishes a keeper that has
 //                   handled pairs from a never-used cold keeper (the fleet
@@ -48,6 +52,9 @@ export interface KeeperDb {
   listPairs(keeper?: string): PairRow[];
   assignPair(pairId: number, keeper: string): void;
   unassignPair(pairId: number): void;
+  /** Register a deployed vault for enrollment derivation (idempotent). */
+  addVault(vault: string): void;
+  listVaults(): VaultRow[];
   listKeepers(): KeeperRow[];
   upsertKeeper(keeper: KeeperRow): void;
   deleteKeeper(name: string): void;
@@ -106,6 +113,11 @@ export interface KeeperRow {
   role: "cold" | "hot";
   everHot: boolean;
   spawnedAt: number;
+}
+
+export interface VaultRow {
+  vault: string;
+  firstSeen: number;
 }
 
 export type ClaimOutcome =
@@ -206,6 +218,11 @@ CREATE TABLE IF NOT EXISTS pairs (
   UNIQUE(delegator, vault, validator_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pairs_keeper ON pairs(keeper);
+
+CREATE TABLE IF NOT EXISTS vaults (
+  vault TEXT PRIMARY KEY,
+  first_seen INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS keepers (
   name TEXT PRIMARY KEY,
@@ -310,6 +327,23 @@ export function openDb(path: string): KeeperDb {
 
     assignPair(pairId, keeper) {
       db.prepare(`UPDATE pairs SET keeper = ? WHERE id = ?`).run(keeper, pairId);
+    },
+
+    addVault(vault) {
+      db.prepare(
+        `INSERT OR IGNORE INTO vaults (vault, first_seen) VALUES (?, ?)`,
+      ).run(vault.toLowerCase(), Date.now());
+    },
+
+    listVaults() {
+      const rows = db.prepare(`SELECT * FROM vaults ORDER BY first_seen`).all() as Record<
+        string,
+        unknown
+      >[];
+      return rows.map((r) => ({
+        vault: String(r.vault),
+        firstSeen: Number(r.first_seen),
+      }));
     },
 
     unassignPair(pairId) {
