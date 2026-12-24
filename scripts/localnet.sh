@@ -4,7 +4,8 @@
 #   scripts/localnet.sh start    start block generation (builds + boots the chain on
 #                                first run; resumes a paused chain)
 #   scripts/localnet.sh pause    stop block generation, PRESERVE state (RPC stays up)
-#   scripts/localnet.sh stop     stop block generation, RESET state (next start = genesis)
+#   scripts/localnet.sh stop     stop block generation, RESET state (next start = genesis;
+#                                the keeper SQLite DB is cleared with it — see below)
 #   scripts/localnet.sh status   block height + service states
 #   scripts/localnet.sh logs     follow the node container logs
 #
@@ -17,8 +18,15 @@
 # stopping `monad-bft` halts consensus (no new blocks) while execution + RPC stay
 # up for reads. State lives in the docker volume + container fs, so `pause` keeps
 # everything; `stop` runs `docker compose down --volumes` and wipes it.
+#
+# keeper DB lifecycle (D17): the SQLite DB (scripts/backend/keeper-db.sqlite) is
+# APP state tied to the CHAIN state — `stop` clears it together with the chain
+# (the reset chain's vault addresses are dead anyway; no migration by design),
+# while `pause` and `start` preserve it. Tear down the pm2 stack FIRST (the
+# keepers hold an open DB handle — see the stop() warning).
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOLONET_DIR="${SOLONET_DIR:-$HOME/dev/monad-solonet}"
 RPC_URL="${MONAD_LOCALNET_RPC_URL:-http://127.0.0.1:48080}"
 BOOT_TIMEOUT_SEC="${LOCALNET_BOOT_TIMEOUT_SEC:-1200}"
@@ -119,6 +127,22 @@ stop() {
   if [ -n "$(node_container)" ]; then
     echo "■ stopping solonet and RESETTING state (containers + volumes removed) …"
     (cd "$SOLONET_DIR" && ./solonetctl down --volumes)
+  fi
+
+  # the keeper DB is app state tied to the chain: a genesis reset wipes it too
+  local db="${KEEPER_DB:-scripts/backend/keeper-db.sqlite}"
+  case "$db" in /*) ;; *) db="$REPO_ROOT/$db" ;; esac
+  if [ -e "$db" ] || [ -e "$db-wal" ] || [ -e "$db-shm" ]; then
+    if command -v pm2 >/dev/null 2>&1 && pm2 list 2>/dev/null | grep -qE "restake.*online"; then
+      # running processes hold an open handle to the DB — deleting it under them
+      # would orphan their writes (and a later autorestart would split-brain onto
+      # a fresh empty DB). Abort the clear; the chain IS reset.
+      echo "⚠ restake pm2 processes are still ONLINE — run 'pm2 delete all' first, then" >&2
+      echo "  re-run '$0 stop' to also clear the keeper DB. (Chain state IS reset.)" >&2
+    else
+      rm -f "$db" "$db-wal" "$db-shm"
+      echo "✔ keeper DB cleared ($db — it was tied to the reset chain state)"
+    fi
   fi
   echo "✔ stopped — next start boots a fresh chain from genesis"
 }

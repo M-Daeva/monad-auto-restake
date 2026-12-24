@@ -16,3 +16,5 @@ broadcast/
 DISCUSSION.md
 KNOWLEDGE.md
 scripts/backend/keeper-state.json
+scripts/backend/keeper-db.sqlite*
+scripts/backend/keeper-enrollment.json
