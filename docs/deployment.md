@@ -178,21 +178,28 @@ Rate limiting, exactly:
 
 ## 10. Updating the deployment (redeploys)
 
-Both pm2 processes run from `~/monad-auto-restake`, so shipping a backend change is a pull + restart — bun runs the TS directly, there is no build step for the server/keeper themselves. Rebuild only when an input they read changed:
+All pm2 processes run from `~/monad-auto-restake`, so shipping a backend change is a pull + restart — bun runs the TS directly, there is no build step for the server/manager/keepers themselves. Rebuild only when an input they read changed:
 
 ```bash
 cd ~/monad-auto-restake
 git pull
-bun install           # only when package.json / bun.lock changed
-bun run build         # only when contracts changed: the vault derivation reads
-                      # out/AutoCompoundVault.json, so a contract change MUST be
-                      # rebuilt before the next vault deploy
-pm2 restart restake-server restake-keeper
+bun install               # only when package.json / bun.lock changed
+bun run build             # only when contracts changed: the vault derivation reads
+                          # out/AutoCompoundVault.json, so a contract change MUST be
+                          # rebuilt before the next vault deploy
+
+# restart only what changed:
+pm2 restart restake-server           # API + /rpc proxy + static UI
+pm2 restart restake-manager          # the fleet owner (§13)
+pm2 restart /restake-keeper/         # the whole keeper fleet (regex: every
+                                     # restake-keeper-* — use your KEEPER_PM2_PREFIX
+                                     # if overridden)
 ```
 
 - `pm2 restart` loads the new code immediately (autorestart also covers it, but restart is instant). If `ecosystem.config.cjs` itself changed, use `pm2 startOrReload ecosystem.config.cjs && pm2 save` instead.
-- **UI changes don't touch the backend**: rebuild + rsync per §5 (`VPS_SSH=root@<ip> bash scripts/deploy-ui.sh`). The server serves the new `dist/` from disk on the next request — no restart needed.
-- Verify after a redeploy: `curl https://<hostname>/info` (network, chain id and keeper address must look right), then `pm2 logs restake-server --lines 20`.
+- **The manager does NOT restart running keepers** — its reconcile (§13) only spawns keepers missing from pm2 and deletes stale `restake-keeper-*` processes, so keeper-loop changes need the explicit fleet restart above; a manager-only change needs only `pm2 restart restake-manager`. Restarting keepers mid-run is safe: pair assignments live in the SQLite DB and an in-flight compound claim is taken over after `KEEPER_CLAIM_STALE_MS`.
+- **UI changes don't touch the backend**: build once on the desktop and rsync per §5 — `VPS_SSH=root@<ip> bash scripts/deploy-ui.sh`. The script builds the sibling UI repo with `VITE_BACKEND_URL=""` + `VITE_MONAD_TESTNET_RPC="/rpc"`, stages `dist/` into `ui-dist/`, and rsyncs it to `~/monad-auto-restake-ui-dist` on the VPS (`SERVER_STATIC_DIR`). The server serves the new `dist/` from disk on the next request — no restart needed.
+- Verify after a redeploy: `pm2 list` (server + manager + the keeper fleet all online), `curl https://<hostname>/info` (network, chain id and keeper address must look right), then `pm2 logs restake-server --lines 20`.
 - **Vault deploys failing with a cryptic RPC error** (e.g. "Missing or invalid parameters.") almost always means the admin is out of MON: the public testnet RPC rejects an underfunded `sendRawTransaction` with a generic `-32000`. Check `cast balance 0x<admin> --rpc-url https://testnet-rpc.monad.xyz`, fund at faucet.monad.xyz if needed. (The current server surfaces the real reason and refuses with an actionable message when the keeper signer has < 0.2 MON.)
 - **`429` from the site's own `/rpc` + empty/truncated validator list**: the rate limiter (see §9) or an upstream throttling the VPS IP. `pm2 logs restake-server` distinguishes them — `[rpc] upstream … answered 429 — failing over` is the upstream, `{"error":"rate limit exceeded…"}` responses are the limiter. The validator list paginates 100/page, so a mid-load RPC failure truncates it and a total failure empties it.
 - **`401` / CSP warnings mentioning `testnet-rpc2.monad.xyz`**: that public endpoint is dead (401 for everyone since 2026-12-20). The UI no longer references it, but wallets ship it in their built-in chain RPC lists — remove it from Rabby's Monad Testnet RPC list and keep `https://<hostname>/rpc` (and optionally `https://testnet-rpc.monad.xyz`) as the wallet's endpoints.
