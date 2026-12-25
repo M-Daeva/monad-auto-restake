@@ -25,7 +25,7 @@ Gas notes (solonet measurements, 2026-12-16, `bun run gas-measure` — two runs,
 
 - The figures above are **execution gas** (`eth_estimateGas`). **Monad bills the gas LIMIT, not gas used** — the repo's tx pipeline adds a +7.5% limit margin (10,750 bps), so the **charged limits** are: delegate 306,870 · compound 337,724 · claimRewards 192,585 · undelegate 184,678 · withdraw 97,769.
 - The full keeper path `compoundFor` (keeper → vault → precompile compound + event) charges **559,047** on solonet (~206k wrapper overhead over the direct precompile call, plus the pipeline margin).
-- Solonet (v0.17.0-patched build) runs **9–17% above the mainnet-doc figures** — expect build drift; re-measure on testnet during staging (§9).
+- Solonet (v0.17.0-patched build) runs **9–17% above the mainnet-doc figures** — expect build drift; re-measure on testnet during staging (§9). **Testnet re-measurement (2026-12-24, real receipts): the keeper path `compoundFor` charges 559,060 — vs 559,047 on solonet, +0.002%, no drift.** Vault ops on testnet: `deploy` 1,164,485 · `delegate` 444,701 · `configure` 106,248, all billed at the limit @ effective 102 gwei (base fee 100). The direct-precompile ops (claim/undelegate/withdraw) still carry the solonet figures until the unstake round trip is measured (§12 of `deployment.md`).
 | Epoch / boundary period | 50,000 blocks (~4h12m) | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
 | Epoch delay | 5,000 rounds (`EPOCH_DELAY_ROUNDS`) | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
 | Dust threshold | delegations < 1 gwei revert | [Staking docs](https://docs.monad.xyz/monad-arch/consensus/staking) |
